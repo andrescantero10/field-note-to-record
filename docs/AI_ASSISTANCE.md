@@ -667,3 +667,29 @@ Tool: Claude Code (Anthropic).
 **Changed or rejected by developer**
 - _Add anything you change before committing._
 
+---
+
+## Course Check Point 2 on Canvas (2026-11-22)
+
+**Done by AI, at the developer's request**
+- Opened the CEN 4010 "Final Project - CHECK POINT 2" check-in in the
+  developer's browser and filled in all seven answers.
+- "What Will You Be Building?": kept the three paragraphs the developer
+  approved for Check Point 1 and added a new progress paragraph, written in
+  his voice from the repo's actual state (model adapter, extraction, phone
+  review page, CRM writer against the mock, injection tests, 999 tests).
+- The design report upload was required this time. The AI found the
+  Assignment 2 Solution Design Report on the developer's computer and
+  proposed it.
+- Showed the full text and every choice to the developer, then submitted
+  after his explicit OK.
+
+**Decided by developer**
+- Submit the answers as drafted.
+- Upload the Assignment 2 Solution Design Report as the draft report.
+- Lifecycle parts reported as completed are the same as Check Point 1
+  ("System models" and "Agent AI pipeline" were left unchecked).
+
+**Changed or rejected by developer**
+- _Add anything you change before committing._
+
