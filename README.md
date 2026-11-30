@@ -93,8 +93,8 @@ off after tax.
 ## Known limitations
 
 - CRM: only a mock exists so far, a pretend CRM kept in the local database.
-  The code that writes a reviewed note to it exists, but the page has no
-  button for it yet, and the live Zoho client is not built. With
+  A fully reviewed note is written to it with the "Write to CRM" button,
+  and is then locked. The live Zoho client is not built yet. With
   `ZOHO_MODE=live` the app refuses to start.
 - CRM duplicates: the app never writes the same note twice, but it does not
   search the CRM for a company that is already there. A second note about the

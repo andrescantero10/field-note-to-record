@@ -11,6 +11,7 @@ request cannot get around them by coming through the web.
     GET  /notes/{id}                    the note and its suggestions
     POST /notes/{id}/extract            try the extraction again after it failed
     POST /notes/{id}/confirm-all        confirm what may be confirmed in bulk
+    POST /notes/{id}/write              write the reviewed note to the CRM
     POST /candidates/{id}/confirm
     POST /candidates/{id}/reject
     POST /candidates/{id}/value         replace the text of a field or commitment
@@ -20,7 +21,10 @@ Who is acting: every request names one of the fixed users in the X-Acting-As
 header. There is no login. This is a limit of the prototype: anyone who can
 reach the server can say he is either user.
 
-Nothing here handles a price, and nothing here writes to the CRM.
+Nothing here handles a price. This module never talks to the CRM itself: the
+write route hands the work to the writer, which checks the policy before
+every CRM call. The CRM client is opened by a function the caller passes in
+(open_crm), so this module never imports the CRM adapter.
 
 Requests are handled one at a time (a lock). Each one opens the database, does
 its work and closes it again.
@@ -31,7 +35,8 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path as FilePath
 from typing import Annotated, Any
@@ -49,6 +54,7 @@ from fieldnote.extraction import ExtractionFailed, extract
 from fieldnote.llm import ModelProvider
 from fieldnote.policy import ActionRefused, PolicyEngine, Rule
 from fieldnote.policy_table import POLICY_TABLE
+from fieldnote.writer import CrmError, Writer
 
 # The people who can use the prototype. "owner" is also the approver named in
 # the policy table.
@@ -71,6 +77,8 @@ PAGE_HEADERS = {
 UNKNOWN_USER = "say who is acting: send the X-Acting-As header with one of " + ", ".join(USERS)
 BAD_REQUEST_SHAPE = "the request is not in the expected form"
 EXTRACTION_FAILED = "the note was saved, but the AI could not read it; try again"
+CRM_FAILED = "the CRM did not accept the write; what was written is remembered, so try again"
+CRM_NOT_SET_UP = "writing to the CRM is not set up on this server"
 
 
 # --- What a request may contain ---------------------------------------------------
@@ -168,8 +176,13 @@ def create_app(
     provider: ModelProvider,
     catalog: Catalog,
     table: Mapping[str, Rule] = POLICY_TABLE,
+    open_crm: Callable[[], Any] | None = None,
 ) -> FastAPI:
-    """Build the web app. Tests pass a temporary database and the fake provider."""
+    """Build the web app. Tests pass a temporary database and the fake provider.
+
+    open_crm returns a CRM client with a close() method; it is called once per
+    write. Without it, the write route answers that writing is not set up.
+    """
     app = FastAPI(title="Field Note to Record", version=__version__, redoc_url=None)
     one_at_a_time = threading.Lock()
     product_names = catalog.product_names()
@@ -219,6 +232,11 @@ def create_app(
     @app.exception_handler(NoteLocked)
     def locked(request: Request, error: NoteLocked) -> JSONResponse:
         return _error(409, "the note is locked and can no longer change")
+
+    @app.exception_handler(CrmError)
+    def crm_failed(request: Request, error: CrmError) -> JSONResponse:
+        # A fixed message: the CRM's own text could contain a token or a URL.
+        return _error(502, CRM_FAILED)
 
     @app.exception_handler(ValueError)
     def broke_a_rule(request: Request, error: ValueError) -> JSONResponse:
@@ -270,6 +288,22 @@ def create_app(
             return {
                 "confirmed": list(result.confirmed),
                 "waiting": [_candidate_json(c) for c in result.waiting],
+            }
+
+    @app.post("/notes/{note_id}/write")
+    def write_to_crm(note_id: NoteId, actor: Actor) -> Any:
+        if open_crm is None:
+            return _error(503, CRM_NOT_SET_UP)
+        with open_services() as s, closing(open_crm()) as crm, Writer(
+            db_path, store=s.store, crm=crm, policy=s.policy, audit=s.audit
+        ) as writer:
+            result = writer.write_note(note_id, actor)
+            return {
+                "records": [
+                    {"kind": r.kind, "crm_id": r.crm_id, "result": r.result}
+                    for r in result.records
+                ],
+                "locked": result.locked,
             }
 
     # --- One suggestion at a time -----------------------------------------------------

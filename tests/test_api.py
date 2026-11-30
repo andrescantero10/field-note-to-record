@@ -15,10 +15,19 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fieldnote import main
-from fieldnote.api import BAD_REQUEST_SHAPE, EXTRACTION_FAILED, MAX_ID, USERS, create_app
+from fieldnote.api import (
+    BAD_REQUEST_SHAPE,
+    CRM_FAILED,
+    CRM_NOT_SET_UP,
+    EXTRACTION_FAILED,
+    MAX_ID,
+    USERS,
+    create_app,
+)
 from fieldnote.audit import AuditLog
 from fieldnote.candidates import CandidateStore
 from fieldnote.catalog import Catalog
+from fieldnote.crm import MockCrm
 from fieldnote.extraction import MAX_NOTE_CHARS
 from fieldnote.llm import FakeProvider, ModelError
 from fieldnote.policy import PolicyEngine, Rule, Tier
@@ -64,8 +73,11 @@ def provider():
     return FakeProvider(ANSWER)
 
 
-def make_client(db_path, provider, table=POLICY_TABLE):
-    return TestClient(create_app(db_path=db_path, provider=provider, catalog=CATALOG, table=table))
+def make_client(db_path, provider, table=POLICY_TABLE, open_crm="mock"):
+    if open_crm == "mock":
+        open_crm = lambda: MockCrm(db_path)  # the pretend CRM, in the same database
+    return TestClient(create_app(db_path=db_path, provider=provider, catalog=CATALOG, table=table,
+                                 open_crm=open_crm))
 
 
 @pytest.fixture
@@ -119,13 +131,16 @@ ROUTES = [
     ("GET", "/notes/{note_id}", "/notes/1", None),
     ("POST", "/notes/{note_id}/extract", "/notes/1/extract", None),
     ("POST", "/notes/{note_id}/confirm-all", "/notes/1/confirm-all", None),
+    ("POST", "/notes/{note_id}/write", "/notes/1/write", None),
     ("POST", "/candidates/{candidate_id}/confirm", "/candidates/1/confirm", None),
     ("POST", "/candidates/{candidate_id}/reject", "/candidates/1/reject", None),
     ("POST", "/candidates/{candidate_id}/value", "/candidates/1/value", {"value": "Changed Inc"}),
     ("POST", "/candidates/{candidate_id}/item", "/candidates/7/item", {"quantity": 5}),
 ]
 WITH_ID = [route for route in ROUTES if "{" in route[1]]
-CHANGES = [route for route in WITH_ID if route[1] != "/notes/{note_id}"]
+# Routes that change a note's suggestions. Writing to the CRM is tested on its
+# own below: it is refused by the policy table, not by the store.
+CHANGES = [route for route in WITH_ID if route[1] not in ("/notes/{note_id}", "/notes/{note_id}/write")]
 # Routes that need no user: FastAPI's own help pages, and the three files of
 # the phone page (the page holds no data; tests/test_page.py covers it).
 BUILT_IN = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/", "/app.js", "/app.css"}
@@ -723,3 +738,154 @@ def test_app_reads_the_env_file_in_its_root_folder(tmp_path, monkeypatch):
 
     assert client.post("/notes", json={"text": NOTE}, headers=REP).status_code == 201
     assert note_count(tmp_path / "fieldnote.db") == 1
+
+
+# --- Writing to the CRM -------------------------------------------------------------------------
+
+
+def review_everything(client, headers=REP):
+    """Decide every suggestion of the worked example (note 1): the gripper
+    gets a product, everything else is confirmed as suggested."""
+    assert client.post("/notes/1/confirm-all", headers=headers).status_code == 200
+    for path, body in [
+        ("/candidates/7/confirm", None),                                 # the arms
+        ("/candidates/8/item", {"product_id": "GRIP-2F-85"}),            # pick the gripper
+        ("/candidates/8/confirm", None),
+        ("/candidates/9/confirm", None),                                 # the promise
+    ]:
+        assert client.post(path, json=body, headers=headers).status_code == 200
+
+
+def crm_records(db_path):
+    with MockCrm(db_path) as crm:
+        return {m: [r.fields for r in crm.records(m)] for m in ("Accounts", "Contacts", "Deals", "Tasks")}
+
+
+def test_a_reviewed_note_is_written_to_the_crm_and_locked(client, saved, db_path):
+    review_everything(client)
+
+    response = client.post("/notes/1/write", headers=REP)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["locked"] is True
+    assert [(r["kind"], r["result"]) for r in body["records"]] == [
+        ("account", "written"), ("contact", "written"), ("deal", "written"), ("task", "written"),
+    ]
+    assert all(r["crm_id"].startswith("mock-") for r in body["records"])
+    records = crm_records(db_path)
+    assert records["Accounts"] == [{"name": "Bayside Packaging"}]
+    assert [len(v) for v in records.values()] == [1, 1, 1, 1]
+
+    after = client.get("/notes/1", headers=REP).json()
+    assert after["note"]["locked"] is True
+    # A locked note cannot change any more.
+    assert client.post("/candidates/1/reject", headers=REP).status_code == 409
+
+
+def test_writing_twice_writes_once(client, saved, db_path):
+    review_everything(client)
+    client.post("/notes/1/write", headers=REP)
+
+    again = client.post("/notes/1/write", headers=REP)
+
+    assert again.status_code == 200
+    assert [r["result"] for r in again.json()["records"]] == ["already written"] * 4
+    assert [len(v) for v in crm_records(db_path).values()] == [1, 1, 1, 1]
+
+
+def test_a_note_still_under_review_is_not_written(client, saved, db_path):
+    client.post("/notes/1/confirm-all", headers=REP)  # the items and the promise still wait
+
+    response = client.post("/notes/1/write", headers=REP)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == (
+        "the note is not ready to write: 3 suggestions are still to review")
+    assert crm_records(db_path) == {"Accounts": [], "Contacts": [], "Deals": [], "Tasks": []}
+    assert client.get("/notes/1", headers=REP).json()["note"]["locked"] is False
+
+
+def test_someone_else_cannot_write_the_note(client, saved, db_path):
+    review_everything(client)
+
+    response = client.post("/notes/1/write", headers=OWNER)
+
+    assert response.status_code == 403
+    assert response.json() == {
+        "detail": "refused by policy: confirmed by someone other than the record owner"}
+    assert crm_records(db_path)["Accounts"] == []
+    assert audit_log(db_path)[-1] == ("owner", "crm.upsert", "refused")
+
+
+def test_a_crm_failure_answers_with_a_fixed_message_and_can_be_retried(db_path, provider):
+    attempts = []
+
+    def flaky_crm():
+        crm = MockCrm(db_path)
+        if not attempts:
+            crm.fail_next = 1  # the first write attempt fails at its first CRM call
+        attempts.append(crm)
+        return crm
+
+    client = make_client(db_path, provider, open_crm=flaky_crm)
+    client.post("/notes", json={"text": NOTE}, headers=REP)
+    review_everything(client)
+
+    failed = client.post("/notes/1/write", headers=REP)
+
+    assert failed.status_code == 502
+    assert failed.json() == {"detail": CRM_FAILED}
+    assert "told to fail" not in failed.text  # the CRM's own message is not shown
+    assert client.get("/notes/1", headers=REP).json()["note"]["locked"] is False
+
+    retried = client.post("/notes/1/write", headers=REP)
+    assert retried.status_code == 200 and retried.json()["locked"] is True
+    assert [len(v) for v in crm_records(db_path).values()] == [1, 1, 1, 1]
+
+
+def test_without_a_crm_writing_is_refused_plainly(db_path, provider):
+    client = make_client(db_path, provider, open_crm=None)
+    client.post("/notes", json={"text": NOTE}, headers=REP)
+    review_everything(client)
+
+    response = client.post("/notes/1/write", headers=REP)
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": CRM_NOT_SET_UP}
+    assert client.get("/notes/1", headers=REP).json()["note"]["locked"] is False
+
+
+def test_the_crm_client_is_closed_after_each_write(db_path, provider):
+    opened = []
+
+    class Tracked(MockCrm):
+        closed = False
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    def open_crm():
+        opened.append(Tracked(db_path))
+        return opened[-1]
+
+    client = make_client(db_path, provider, open_crm=open_crm)
+    client.post("/notes", json={"text": NOTE}, headers=REP)
+    client.post("/notes/1/write", headers=REP)   # refused: not ready
+    review_everything(client)
+    client.post("/notes/1/write", headers=REP)   # written
+
+    assert len(opened) == 2 and all(crm.closed for crm in opened)
+
+
+def test_the_app_built_from_settings_can_write_to_the_mock_crm(tmp_path):
+    settings = {"LLM_PROVIDER": "fake", "DATABASE_PATH": str(tmp_path / "chosen.db"), "ZOHO_MODE": "mock"}
+    client = TestClient(main.build_app(settings, ROOT))
+    client.post("/notes", json={"text": NOTE}, headers=REP)
+
+    response = client.post("/notes/1/write", headers=REP)
+
+    # The built-in fake reads nothing, so the note has no account to write.
+    assert response.status_code == 400
+    assert "the account name is not confirmed" in response.json()["detail"]

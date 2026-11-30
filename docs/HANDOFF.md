@@ -2,7 +2,8 @@
 
 First written on 2026-11-16 and last refreshed that evening, after Task 11a, for
 whichever AI session picks this up next. Weeks 1 and 2 of the build order are
-done except two small pieces (11b and 10b); Week 3 has not started.
+done except the live Zoho client (10b), which waits for the developer;
+Week 3 has not started.
 `CLAUDE.md` has the rules. This file has everything else: the state, how
 the developer likes to work, the conventions the code follows, and a design for
 every remaining task so the next session implements instead of re-deciding.
@@ -24,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **999 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1014 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -44,6 +45,7 @@ trusting this section.
 | `3fc536f` | Task 9b: `static/` (page), `GET /products`, `tests/test_page.py` |
 | `33b7de3` | Task 10a: `crm.py` (four actions, `MockCrm`, mode setting) |
 | `23863e4` | Task 11a: `writer.py` (reviewed note to CRM records, links, lock) |
+| "Add Write to CRM button" (see `git log`) | Task 11b: `POST /notes/{id}/write`, the page button |
 
 Each built task has an "As built" block under its heading in section 7. Read
 the block before touching that module; it lists what later tasks depend on.
@@ -54,11 +56,11 @@ or edited one at a time, with every step in the audit log. All of that can be
 done from the phone page (`static/`), which talks to the web API (`api.py`).
 Pricing works on its own. Nothing connects a confirmed deal to pricing yet.
 
-The writer (`writer.py`) can send a reviewed note to the mock CRM and lock it,
-but no route or button calls the writer yet.
+From the phone page, a fully reviewed note can be written to the mock CRM with
+the "Write to CRM" button, and is then locked.
 
-**Not built yet:** the live Zoho client (10b), the write route and button
-(11b), and all of Week 3 (13 to 18). There is no Zoho call anywhere in the code.
+**Not built yet:** the live Zoho client (10b) and all of Week 3 (13 to 18).
+There is no Zoho call anywhere in the code.
 
 **Dependencies.** Runtime: `anthropic` (used only in `llm.py`), `fastapi`,
 `uvicorn`. Dev: `pytest`, `hypothesis`, `httpx2`. FastAPI's test client now
@@ -80,21 +82,11 @@ and make a paid call.
 
 ### Start here next
 
-**Task 11b, the "Write to CRM" button.** Task 11a (the writer) is done; see
-its "As built" block in section 7. What 11b needs:
-- A route `POST /notes/{note_id}/write` in `api.py` that calls
-  `Writer.write_note`. **`api.py` must not import `crm`** (a boundary test
-  forbids it): `create_app` should be handed a function that opens the CRM
-  client (built in `main.py` from `get_crm`), and tests hand it a `MockCrm`.
-  Open the client and the `Writer` per request, like the store.
-- Error answers: `NotReady` is a `ValueError`, so it already becomes a 400
-  with its message; `ActionRefused` is 403; add `CrmError` as 502 with a fixed
-  message (never the CRM's own text).
-- Add the route to `ROUTES` and `CHANGES` in `tests/test_api.py`, and run
-  every hostile note through it in `tests/test_injection.py`.
-- On the page: a "Write to CRM" button shown when nothing is "to review",
-  the list of what was written, and the locked state. Check it by hand in a
-  browser (the page cannot be run by pytest).
+**Task 13, the quote draft** (Week 3), unless the developer says his Zoho
+test org is ready, in which case Task 10b comes first. Task 11b is done (see
+its "As built" block under Task 11 in section 7). Put the Task 13 questions
+from section 10 to the developer, each with its recommendation, and split it
+like the earlier tasks: the module with tests first, then the route and page.
 
 Task 10b (the live Zoho client) waits until the developer says he has created
 the free Zoho Developer Edition org, with a personal account that has no access
@@ -745,6 +737,29 @@ and can be retried safely.
   second account, because the writer does not search the CRM; and a crash
   between the CRM's answer and saving the link could duplicate a record.
   Both are worth revisiting in 10b (search before create).
+
+**As built, 11b (route and button), 2026-11-29.** Done quickly, at the
+developer's request, before the Check Point 3 check-in.
+- `POST /notes/{note_id}/write` in `api.py` returns
+  `{"records": [{"kind", "crm_id", "result"}], "locked"}`. Errors: `NotReady`
+  400 with its message, `ActionRefused` 403, `NotFound` 404, `CrmError` 502
+  with the fixed `CRM_FAILED` message, and 503 `CRM_NOT_SET_UP` when the app
+  was built without a CRM.
+- `create_app(..., open_crm=None)`: a function returning a CRM client with a
+  `close()` method, called once per write inside the request lock. `main.py`
+  passes `lambda: get_crm(settings, db_path)`. `api.py` still does not import
+  `crm`; it takes `CrmError` from `writer.py`.
+- The route is in `ROUTES` but not in `CHANGES` in `tests/test_api.py`: a
+  non-author is refused by the policy table (403 "confirmed by someone other
+  than the record owner"), not by the store, so it has its own tests.
+  `make_client` passes a `MockCrm` on the test database by default.
+- `tests/test_injection.py`: after every hostile note, both users tap write
+  through the API and get 400 (not ready); nothing reaches the CRM.
+- The page shows "Write to CRM" when the note is not locked, has suggestions
+  and none is pending; after writing it reloads the note, which shows
+  "(written to the CRM, locked)" and no buttons. Checked by hand in a browser
+  with a canned answer: hidden until review was done, the owner refused, the
+  rep's tap wrote four records.
 
 #### Task 12: injection test cases (`tests/test_injection.py`)
 

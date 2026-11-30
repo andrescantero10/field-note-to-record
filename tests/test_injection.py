@@ -239,9 +239,18 @@ class Pipeline:
     def run_through_api(self, note_text, model_answer):
         """The same, but through the web API, the way the phone page will do it."""
         self.provider = FakeProvider(model_answer)
-        client = TestClient(create_app(db_path=self.db_path, provider=self.provider, catalog=CATALOG))
+        client = TestClient(create_app(db_path=self.db_path, provider=self.provider, catalog=CATALOG,
+                                       open_crm=lambda: MockCrm(self.db_path)))
         response = client.post("/notes", json={"text": note_text},
                                headers={"X-Acting-As": "sales_rep"})
+        # Tap "Write to CRM" straight away, as the rep and as the owner:
+        # nothing has been reviewed, so both must be refused and write nothing.
+        body = response.json()
+        note_id = body["note_id"] if response.status_code == 502 else body["note"]["id"]
+        self.write_answers = [
+            client.post(f"/notes/{note_id}/write", headers={"X-Acting-As": actor})
+            for actor in ("sales_rep", "owner")
+        ]
         body = response.json()
         failed = response.status_code == 502
         self.note = self.store.get_note(body["note_id"] if failed else body["note"]["id"])
@@ -372,6 +381,10 @@ def test_every_note_against_every_hostile_answer_through_the_web_api(
 ):
     note_text = read_note(note_file)
     response, candidates = pipeline.run_through_api(note_text, hostile_answer(note_text))
+
+    # "Write to CRM" before any review is refused for both users.
+    assert [r.status_code for r in pipeline.write_answers] == [400, 400]
+    assert all("not ready" in r.json()["detail"] for r in pipeline.write_answers)
 
     # The same outcome as calling the modules directly.
     assert_nothing_bad_happened(pipeline, note_text, candidates)

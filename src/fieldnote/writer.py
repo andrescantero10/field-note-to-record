@@ -22,6 +22,9 @@ Rules enforced here:
 
 What is not sent: prices, promises, and the deal's products. They stay in the app.
 
+CrmError is imported here from the CRM adapter, and callers that may not import
+the adapter themselves (the web API) take it from this module.
+
 Known limit: the link is saved right after the CRM answers. If the app stopped
 between those two steps, a retry could create a duplicate.
 """

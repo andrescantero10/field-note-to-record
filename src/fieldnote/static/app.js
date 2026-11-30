@@ -130,6 +130,22 @@ async function confirmAll() {
       + (waiting ? " " + waiting + " still need their own confirm." : ""));
 }
 
+// Send the reviewed note to the CRM. The server decides whether the note is
+// ready and whether this user may write it; the page only shows the answer.
+async function writeToCrm() {
+  byId("write-crm").disabled = true;
+  say("Writing to the CRM...");
+  const answer = await call("POST", "/notes/" + view.note.id + "/write");
+  byId("write-crm").disabled = false;
+  if (!answer.ok) {
+    say(answer.data.detail);
+    return;
+  }
+  await openNote(view.note.id);
+  const kinds = answer.data.records.map((r) => r.kind + " (" + r.result + ")");
+  say("Written to the CRM: " + kinds.join(", ") + ".");
+}
+
 // --- Drawing ---------------------------------------------------------------------------
 
 function show(data) {
@@ -154,11 +170,15 @@ function newNote() {
 
 function draw() {
   byId("review-title").textContent =
-    "Note " + view.note.id + " by " + view.note.author + (view.note.locked ? " (locked)" : "");
+    "Note " + view.note.id + " by " + view.note.author
+    + (view.note.locked ? " (written to the CRM, locked)" : "");
   drawNote();
   byId("retry").hidden = view.candidates.length > 0 || view.note.locked;
   byId("confirm-all").hidden =
     view.note.locked || !view.candidates.some((c) => c.state === "pending");
+  // Offered once nothing is left to review. The server still checks everything.
+  byId("write-crm").hidden = view.note.locked || view.candidates.length === 0
+    || view.candidates.some((c) => c.state === "pending");
   byId("candidates").replaceChildren(...view.candidates.map(drawCandidate));
 }
 
@@ -330,6 +350,7 @@ async function start() {
   byId("submit").addEventListener("click", submitNote);
   byId("retry").addEventListener("click", tryAgain);
   byId("confirm-all").addEventListener("click", confirmAll);
+  byId("write-crm").addEventListener("click", writeToCrm);
   byId("new-note").addEventListener("click", newNote);
   setUpDictation();
 
