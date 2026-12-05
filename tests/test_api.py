@@ -9,6 +9,8 @@ import shutil
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -32,6 +34,7 @@ from fieldnote.extraction import MAX_NOTE_CHARS
 from fieldnote.llm import FakeProvider, ModelError
 from fieldnote.policy import PolicyEngine, Rule, Tier
 from fieldnote.policy_table import POLICY_TABLE
+from fieldnote.pricing import QuoteLine, price_quote
 
 ROOT = Path(__file__).resolve().parent.parent
 CATALOG = Catalog.from_csv(ROOT / "data" / "catalog.csv")
@@ -132,6 +135,8 @@ ROUTES = [
     ("POST", "/notes/{note_id}/extract", "/notes/1/extract", None),
     ("POST", "/notes/{note_id}/confirm-all", "/notes/1/confirm-all", None),
     ("POST", "/notes/{note_id}/write", "/notes/1/write", None),
+    ("POST", "/notes/{note_id}/quote", "/notes/1/quote", {"discount": "0"}),
+    ("GET", "/notes/{note_id}/quotes", "/notes/1/quotes", None),
     ("POST", "/candidates/{candidate_id}/confirm", "/candidates/1/confirm", None),
     ("POST", "/candidates/{candidate_id}/reject", "/candidates/1/reject", None),
     ("POST", "/candidates/{candidate_id}/value", "/candidates/1/value", {"value": "Changed Inc"}),
@@ -140,7 +145,8 @@ ROUTES = [
 WITH_ID = [route for route in ROUTES if "{" in route[1]]
 # Routes that change a note's suggestions. Writing to the CRM is tested on its
 # own below: it is refused by the policy table, not by the store.
-CHANGES = [route for route in WITH_ID if route[1] not in ("/notes/{note_id}", "/notes/{note_id}/write")]
+CHANGES = [route for route in WITH_ID if route[1] not in (
+    "/notes/{note_id}", "/notes/{note_id}/write", "/notes/{note_id}/quote", "/notes/{note_id}/quotes")]
 # Routes that need no user: FastAPI's own help pages, and the three files of
 # the phone page (the page holds no data; tests/test_page.py covers it).
 BUILT_IN = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/", "/app.js", "/app.css"}
@@ -889,3 +895,114 @@ def test_the_app_built_from_settings_can_write_to_the_mock_crm(tmp_path):
     # The built-in fake reads nothing, so the note has no account to write.
     assert response.status_code == 400
     assert "the account name is not confirmed" in response.json()["detail"]
+
+
+# --- Quotes ---------------------------------------------------------------------------------------
+
+
+def written_note(client):
+    """The worked example, fully reviewed and written to the CRM (note 1)."""
+    review_everything(client)
+    assert client.post("/notes/1/write", headers=REP).status_code == 200
+
+
+def test_a_written_note_gets_a_quote_priced_by_the_engine(client, saved, db_path):
+    written_note(client)
+
+    response = client.post("/notes/1/quote", json={"discount": "500.00"}, headers=REP)
+
+    assert response.status_code == 201
+    quote = response.json()
+    assert (quote["note_id"], quote["created_by"], quote["state"]) == (1, "sales_rep", "draft")
+    today = datetime.now(timezone.utc).date()
+    engine = price_quote(CATALOG, [QuoteLine("ARM-6KG", 2), QuoteLine("GRIP-2F-85", 1)], today,
+                         Decimal("500.00"))
+    record = quote["record"]
+    assert [(l["product_id"], l["quantity"], l["line_total"]) for l in record["lines"]] == [
+        (l.product_id, l.quantity, str(l.line_total)) for l in engine.lines]
+    assert (record["subtotal"], record["discount"], record["grand_total"], record["has_discount"]) == (
+        str(engine.subtotal), "500.00", str(engine.grand_total), True)
+    assert audit_log(db_path)[-1] == ("sales_rep", "quote.draft", "succeeded")
+
+
+def test_the_note_lists_its_quotes_for_either_user(client, saved):
+    written_note(client)
+    first = client.post("/notes/1/quote", json={}, headers=REP).json()  # no discount
+    second = client.post("/notes/1/quote", json={"discount": "100"}, headers=REP).json()
+
+    for headers in (REP, OWNER):
+        listed = client.get("/notes/1/quotes", headers=headers)
+        assert listed.status_code == 200
+        assert listed.json() == {"quotes": [first, second]}
+    assert first["record"]["has_discount"] is False and first["record"]["discount"] == "0.00"
+
+
+def test_a_note_not_yet_written_cannot_be_quoted(client, saved):
+    review_everything(client)
+
+    response = client.post("/notes/1/quote", json={"discount": "0"}, headers=REP)
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "the note must be written to the CRM before it can be quoted"}
+    assert client.get("/notes/1/quotes", headers=REP).json() == {"quotes": []}
+
+
+def test_someone_else_cannot_draft_the_quote(client, saved, db_path):
+    written_note(client)
+
+    response = client.post("/notes/1/quote", json={"discount": "0"}, headers=OWNER)
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "only the note's author may review it"}
+    assert audit_log(db_path)[-1] == ("owner", "quote.draft", "refused")
+
+
+@pytest.mark.parametrize("discount", [
+    "abc", "-1", "1.005", "1e3", "1,000", " 5", "", "0x10", "1234567890", 500, 500.0, None,
+])
+def test_a_discount_in_the_wrong_form_is_refused(client, saved, discount):
+    written_note(client)
+
+    response = client.post("/notes/1/quote", json={"discount": discount}, headers=REP)
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": BAD_REQUEST_SHAPE}
+    assert client.get("/notes/1/quotes", headers=REP).json() == {"quotes": []}
+
+
+def test_a_body_with_a_price_or_total_is_refused(client, saved):
+    written_note(client)
+    for body in ({"discount": "0", "grand_total": "1.00"}, {"discount": "0", "unit_price": "1"},
+                 {"lines": []}):
+        assert client.post("/notes/1/quote", json=body, headers=REP).status_code == 422
+
+
+def test_a_discount_larger_than_the_subtotal_is_refused(client, saved):
+    written_note(client)
+
+    response = client.post("/notes/1/quote", json={"discount": "999999999"}, headers=REP)
+
+    assert response.status_code == 400
+    assert "larger than the subtotal" in response.json()["detail"]
+
+
+def test_a_product_with_no_current_price_stops_the_quote(db_path):
+    text = "Met Dana at Bayside Packaging. They want 1 VIS-3D."
+    answer = json.dumps({
+        "account": {"name": _field("Bayside Packaging")},
+        "contact": {"name": _field("Dana"), "email": None, "phone": None},
+        "items": [{"product_id": "VIS-3D", "quantity": 1, "quote": "1 VIS-3D", "kind": "customer_stated"}],
+        "commitments": [],
+        "task": {"subject": None, "due": None},
+    })
+    client = make_client(db_path, FakeProvider(answer))
+    client.post("/notes", json={"text": text}, headers=REP)
+    client.post("/notes/1/confirm-all", headers=REP)
+    assert client.post("/notes/1/write", headers=REP).status_code == 200
+
+    response = client.post("/notes/1/quote", json={"discount": "0"}, headers=REP)
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "VIS-3D" in detail and "not yet effective" in detail and "no quote was made" in detail
+    assert client.get("/notes/1/quotes", headers=REP).json() == {"quotes": []}

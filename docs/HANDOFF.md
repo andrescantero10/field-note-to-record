@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1041 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1074 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -47,7 +47,8 @@ trusting this section.
 | `23863e4` | Task 11a: `writer.py` (reviewed note to CRM records, links, lock) |
 | `ed17f62` | Task 11b: `POST /notes/{id}/write`, the page button |
 | `bcbb907` | Repo docs: README, `docs/architecture.md`, `docs/VALIDATION.md`, CONTRIBUTING, CI |
-| "Add quote draft" (see `git log`) | Task 13a: `quotes.py` |
+| `5d9d0cf` | Task 13a: `quotes.py` |
+| "Add quote to the page" (see `git log`) | Task 13b: quote routes and page area |
 
 Each built task has an "As built" block under its heading in section 7. Read
 the block before touching that module; it lists what later tasks depend on.
@@ -96,16 +97,16 @@ test counts, requirement status, and the "Next steps" list. The report's
 editable copy is a Markdown file on the developer's computer (outside the
 repo); it names the real company, so nothing from it goes into the repo.
 
-**Task 13b, the quote on the page.** Task 13a (the module) is done; see its
-"As built" block under Task 13 in section 7. What 13b needs: a route
-`POST /notes/{id}/quote` with body `{"discount": "0.00"}` (parse the text to
-`Decimal`; refuse anything else with 422), `GET /notes/{id}/quotes`, both added
-to `ROUTES` in `tests/test_api.py`; a "Draft quote" button on the page once the
-note is locked, a discount box, and the lines and totals shown with
-`textContent`; `NoCurrentPrice` answered as 409 with the product and reason;
-`NotQuotable` is a `ValueError`, so it is already a 400. Prices appear in the
-quote answer only: `test_no_answer_ever_carries_a_price` must keep passing for
-every other route. Then Task 14 (fresh session) and Task 15.
+**Next: Task 10b (live Zoho) if the developer's Developer Edition org exists,
+otherwise Task 14 (validation, fresh session) and Task 15 (red approval).**
+Task 13 is done (13a module, 13b route and page; see "As built" under Task 13).
+On 2026-12-05 the AI opened Zoho's sign-up for the free Developer Edition in
+the app's built-in browser (not his Chrome, which is signed in to the
+company's real Zoho), for him to create a **personal** account. Long term the
+company wants to use the app on its own CRM: the agreed path is Developer
+Edition now, then a Zoho Sandbox in the company org (an owner decision), then
+production with the owner's sign-off, a real login, and consent for sending
+note text to the model.
 
 Task 10b (the live Zoho client) waits until the developer says he has created
 the free Zoho Developer Edition org, with a personal account that has no access
@@ -856,6 +857,21 @@ tier of every action is the table's; the attempt is visible in the audit log.
   `crm`, `writer` or `api`. `tests/test_injection.py`: no quote from an
   unreviewed note; after the worst review, a quote holds exactly the engine's
   figures (10 of the 110 runs reach a quote).
+
+**As built, 13b (routes and page), 2026-12-05.**
+- `POST /notes/{id}/quote` (201) with body `{"discount": "500.00"}`: text
+  only, digits with at most two decimals, at most 9 digits; anything else
+  (numbers included) is 422. `GET /notes/{id}/quotes` returns
+  `{"quotes": [...]}` for either user; unknown note 404. Both are in
+  `ROUTES` but not in `CHANGES` in `tests/test_api.py`.
+- `NoCurrentPrice` is answered 409 with the catalog's message plus "no quote
+  was made". `NotQuotable` and a too-large discount are 400.
+- Figures appear only in these two answers; `test_no_answer_ever_carries_a_price`
+  still covers the other routes.
+- The page shows a quote area once the note is locked: a discount box, "Draft
+  quote", and each quote as stacked lines plus a totals table. `money()` only
+  inserts commas into the server's text; the page does no arithmetic. A
+  discounted quote says it will need the owner's approval.
 - Calls `price_quote` and stores the result as an unchangeable snapshot,
   including which catalog row priced each line.
 - `NoCurrentPrice` becomes a hard stop shown to the user with the product and the

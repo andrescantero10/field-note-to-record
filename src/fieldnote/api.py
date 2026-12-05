@@ -12,6 +12,8 @@ request cannot get around them by coming through the web.
     POST /notes/{id}/extract            try the extraction again after it failed
     POST /notes/{id}/confirm-all        confirm what may be confirmed in bulk
     POST /notes/{id}/write              write the reviewed note to the CRM
+    POST /notes/{id}/quote              draft a quote from a written note
+    GET  /notes/{id}/quotes             the note's quotes
     POST /candidates/{id}/confirm
     POST /candidates/{id}/reject
     POST /candidates/{id}/value         replace the text of a field or commitment
@@ -21,7 +23,8 @@ Who is acting: every request names one of the fixed users in the X-Acting-As
 header. There is no login. This is a limit of the prototype: anyone who can
 reach the server can say he is either user.
 
-Nothing here handles a price. This module never talks to the CRM itself: the
+Figures appear only in the two quote routes, exactly as the pricing engine
+produced them; nothing here computes one. This module never talks to the CRM itself: the
 write route hands the work to the writer, which checks the policy before
 every CRM call. The CRM client is opened by a function the caller passes in
 (open_crm), so this module never imports the CRM adapter.
@@ -39,21 +42,23 @@ from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path as FilePath
+from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from fieldnote import __version__
 from fieldnote.audit import AuditLog
 from fieldnote.candidates import Candidate, CandidateStore, NotAuthor, NoteLocked, NotFound
-from fieldnote.catalog import Catalog
+from fieldnote.catalog import Catalog, NoCurrentPrice
 from fieldnote.extraction import ExtractionFailed, extract
 from fieldnote.llm import ModelProvider
 from fieldnote.policy import ActionRefused, PolicyEngine, Rule
 from fieldnote.policy_table import POLICY_TABLE
+from fieldnote.quotes import QuoteStore, StoredQuote
 from fieldnote.writer import CrmError, Writer
 
 # The people who can use the prototype. "owner" is also the approver named in
@@ -102,6 +107,12 @@ class ValueIn(_Body):
 class ItemIn(_Body):
     product_id: str | None = None
     quantity: int | None = None
+
+
+class QuoteIn(_Body):
+    # Dollars as text, like "500" or "500.00": digits, at most two decimals.
+    # Text, not a number, so it never passes through a float on the way in.
+    discount: Annotated[str, StringConstraints(pattern=r"^[0-9]{1,9}(\.[0-9]{1,2})?$")] = "0"
 
 
 def acting_user(x_acting_as: Annotated[str | None, Header()] = None) -> str:
@@ -156,6 +167,17 @@ def _note_json(store: CandidateStore, note_id: int) -> dict[str, Any]:
             "locked": note.locked,
         },
         "candidates": [_candidate_json(c) for c in store.candidates(note_id)],
+    }
+
+
+def _quote_json(q: StoredQuote) -> dict[str, Any]:
+    return {
+        "id": q.id,
+        "note_id": q.note_id,
+        "created_by": q.created_by,
+        "created_at": q.created_at,
+        "state": q.state,
+        "record": q.record,
     }
 
 
@@ -238,6 +260,10 @@ def create_app(
         # A fixed message: the CRM's own text could contain a token or a URL.
         return _error(502, CRM_FAILED)
 
+    @app.exception_handler(NoCurrentPrice)
+    def no_price(request: Request, error: NoCurrentPrice) -> JSONResponse:
+        return _error(409, f"{error}; no quote was made")
+
     @app.exception_handler(ValueError)
     def broke_a_rule(request: Request, error: ValueError) -> JSONResponse:
         return _error(400, str(error))
@@ -305,6 +331,21 @@ def create_app(
                 ],
                 "locked": result.locked,
             }
+
+    @app.post("/notes/{note_id}/quote", status_code=201)
+    def draft_quote(note_id: NoteId, body: QuoteIn, actor: Actor) -> Any:
+        with open_services() as s, QuoteStore(
+            db_path, store=s.store, catalog=catalog, policy=s.policy, audit=s.audit
+        ) as quotes:
+            return _quote_json(quotes.draft(note_id, actor, Decimal(body.discount)))
+
+    @app.get("/notes/{note_id}/quotes")
+    def list_quotes(note_id: NoteId, actor: Actor) -> Any:
+        with open_services() as s, QuoteStore(
+            db_path, store=s.store, catalog=catalog, policy=s.policy, audit=s.audit
+        ) as quotes:
+            s.store.get_note(note_id)  # NotFound for an unknown note
+            return {"quotes": [_quote_json(q) for q in quotes.for_note(note_id)]}
 
     # --- One suggestion at a time -----------------------------------------------------
 

@@ -89,6 +89,21 @@ mark { background: #ffe27a; }
 .tag.warn { background: #fde6c8; }
 .editor > * { margin-top: 0.5rem; }
 
+#quote-area label { display: block; margin-bottom: 0.3rem; }
+.quote {
+  margin: 0.6rem 0;
+  padding: 0.75rem;
+  border: 1px solid #d5d9e0;
+  border-radius: 8px;
+  background: #fff;
+}
+.quote table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.quote th, .quote td { padding: 0.25rem 0.2rem; border-bottom: 1px solid #e7eaef; text-align: left; }
+.quote .num { text-align: right; white-space: nowrap; }
+.quote .grand td { font-weight: 600; border-bottom: none; }
+.qline { padding: 0.4rem 0; border-bottom: 1px solid #e7eaef; }
+.qtop { display: flex; justify-content: space-between; gap: 0.5rem; font-weight: 600; }
+
 #message {
   position: fixed;
   left: 0;

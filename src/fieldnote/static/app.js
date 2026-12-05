@@ -24,6 +24,7 @@ let view = null;        // {note, candidates}: what the server last sent
 let products = [];      // [{id, name}] for the "pick a product" list
 let selectedId = null;  // the suggestion whose words are highlighted in the note
 let editingId = null;   // the suggestion being edited
+let quotes = [];        // the open note's quotes, as the server sent them
 
 function byId(id) {
   return document.getElementById(id);
@@ -146,6 +147,70 @@ async function writeToCrm() {
   say("Written to the CRM: " + kinds.join(", ") + ".");
 }
 
+// The quotes of a written note. Every figure in them comes from the server's
+// pricing engine; the page only shows the text it receives.
+async function loadQuotes() {
+  const answer = await call("GET", "/notes/" + view.note.id + "/quotes");
+  quotes = answer.ok ? answer.data.quotes : [];
+  drawQuotes();
+}
+
+async function draftQuote() {
+  const discount = byId("discount").value.trim() || "0";
+  byId("draft-quote").disabled = true;
+  const answer = await call("POST", "/notes/" + view.note.id + "/quote", {discount});
+  byId("draft-quote").disabled = false;
+  if (!answer.ok) {
+    say(answer.status === 422 ? "Type the discount as dollars, like 500 or 500.00." : answer.data.detail);
+    return;
+  }
+  say("Quote " + answer.data.id + " drafted.");
+  await loadQuotes();
+}
+
+// "45582.50" -> "$45,582.50". Only adds commas to the text; no arithmetic,
+// so the figure shown is exactly the one the server sent.
+function money(text) {
+  const [whole, cents] = text.split(".");
+  return "$" + whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (cents === undefined ? "" : "." + cents);
+}
+
+function totalRow(label, value, className) {
+  const tr = make("tr", className);
+  tr.append(make("td", "", label), make("td", "num", value));
+  return tr;
+}
+
+function drawQuotes() {
+  const box = byId("quotes");
+  box.replaceChildren(...quotes.slice().reverse().map((q) => {
+    const r = q.record;
+    const card = make("div", "quote");
+    card.append(make("div", "label", "Quote " + q.id + " (" + q.state + "), priced on " + r.priced_on));
+    // One block per line, stacked so it fits a phone without sideways scrolling.
+    for (const line of r.lines) {
+      const block = make("div", "qline");
+      const top = make("div", "qtop");
+      top.append(make("span", "", line.quantity + " × " + line.product_id),
+                 make("span", "num", money(line.line_total)));
+      block.append(top, make("div", "reason", line.name),
+                   make("div", "reason", money(line.unit_price) + " each, tax " + money(line.tax)));
+      card.append(block);
+    }
+    const table = make("table");
+    table.append(totalRow("Before tax", money(r.total_before_tax)));
+    table.append(totalRow("Tax", money(r.total_tax)));
+    table.append(totalRow("Subtotal", money(r.subtotal)));
+    table.append(totalRow("Discount", "- " + money(r.discount)));
+    table.append(totalRow("Grand total", money(r.grand_total), "grand"));
+    card.append(table);
+    if (r.has_discount) {
+      card.append(make("div", "reason", "Has a discount: releasing it will need the owner's approval."));
+    }
+    return card;
+  }));
+}
+
 // --- Drawing ---------------------------------------------------------------------------
 
 function show(data) {
@@ -154,7 +219,9 @@ function show(data) {
   history.replaceState(null, "", "#note=" + data.note.id);
   byId("write").hidden = true;
   byId("review").hidden = false;
+  quotes = [];
   draw();
+  if (data.note.locked) loadQuotes();
 }
 
 function newNote() {
@@ -179,6 +246,8 @@ function draw() {
   // Offered once nothing is left to review. The server still checks everything.
   byId("write-crm").hidden = view.note.locked || view.candidates.length === 0
     || view.candidates.some((c) => c.state === "pending");
+  byId("quote-area").hidden = !view.note.locked;
+  drawQuotes();
   byId("candidates").replaceChildren(...view.candidates.map(drawCandidate));
 }
 
@@ -351,6 +420,7 @@ async function start() {
   byId("retry").addEventListener("click", tryAgain);
   byId("confirm-all").addEventListener("click", confirmAll);
   byId("write-crm").addEventListener("click", writeToCrm);
+  byId("draft-quote").addEventListener("click", draftQuote);
   byId("new-note").addEventListener("click", newNote);
   setUpDictation();
 

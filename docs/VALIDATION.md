@@ -8,7 +8,7 @@ Solution Design Report.
 
 | Evidence | Result |
 |---|---|
-| Automated tests | **1,041 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
+| Automated tests | **1,074 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
 | Hostile inputs | 10 sample notes × 11 hostile model answers, run three ways (330 runs): nothing bad happened in any of them |
 | Deliberate breaks ("mutation checks") | Over 130 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
 | Real model calls | 3 calls to Claude Opus 5.5 with invented notes; one result led to a code change |
@@ -19,7 +19,7 @@ Solution Design Report.
 | File | Tests | What it proves |
 |---|---|---|
 | `test_injection.py` | 339 | Hostile notes and a hostile model cannot confirm, write, quote, price or approve anything |
-| `test_api.py` | 165 | Every web route: who may call it, bad input, refusals, the write button's route |
+| `test_api.py` | 198 | Every web route: who may call it, bad input, refusals, the write and quote routes |
 | `test_extraction.py` | 78 | Spans come from the note, "not stated" when absent, only allowed keys survive, no prices |
 | `test_candidates.py` | 66 | Confirm, reject, edit; the one-by-one rule; the author-only rule; the lock |
 | `test_crm.py` | 62 | The CRM adapter has four actions only; the mock behaves like the real CRM |
@@ -56,7 +56,8 @@ stated), **Not built**.
 | FR-23 | Nothing is ever sent outside the company | Built: no such path exists | `test_crm.py`, `test_boundaries.py` |
 | FR-24 | No figure is produced or seen by a model | Built | `test_extraction.py`, `test_injection.py`, `test_llm.py` |
 | FR-26 | No mode records a conversation | Built: one typed or dictated note | Code review; page |
-| FR-27 | A quote from a confirmed deal | Built in code: the confirmed products and quantities of a written note, with no re-entry; no page button yet | `test_quotes.py` |
+| FR-27 | A quote from a confirmed deal | Built: "Draft quote" uses the confirmed products and quantities of a written note, with no re-entry | `test_quotes.py`, `test_api.py`; browser check |
+| FR-33 | Each figure's source is visible in review | Partial: each line shows its unit price and tax and the quote shows its price date; the catalog row's date is stored but not shown | `test_quotes.py` |
 | FR-28 | Each figure points to the catalog row it came from | Built: every stored line keeps the effective date of the catalog row used | `test_quotes.py`, `test_pricing.py` |
 | FR-30 | Independent recomputation of every total | Not built | — |
 | FR-31 | No current price means a hard stop | Built: the quote stops, names the product and the reason, stores nothing, and logs it | `test_quotes.py`, `test_catalog.py` |
@@ -120,7 +121,7 @@ show the tests notice. Examples, and the counts recorded per task in
 | CRM adapter | 20 | live mode quietly becoming the mock; a fifth action added |
 | Writer | 17 | the policy answer ignored; a task created twice |
 | Write button | 7 | the write done as the note's author whoever taps; the CRM's error shown |
-| Quote draft | 11 | a missing price skipped instead of stopping; money stored as a float; the discount not taken off |
+| Quote draft | 16 | a missing price skipped instead of stopping; money stored as a float; any text accepted as a discount |
 
 Two breaks were not caught and both were examined: one did not actually change
 behavior (the mock CRM closes itself), so a real version was run and caught;
@@ -148,6 +149,10 @@ Done at phone size with a free canned model answer:
 - a failed model call shows "Try again", which works
 - "Write to CRM" appears only when nothing is left to review, writes four
   records, and the note shows as locked
+- "Draft quote" appears only on a written note; worked example A (2 ARM-6KG,
+  1 WAR-ARM-2Y, 1 SVC-SHIP, $2,000 discount) shows a grand total of
+  $43,582.50, as in the pricing spec; a discount of `abc` and a quote by the
+  owner are refused; the quote fits a 375 px screen with no sideways scrolling
 
 Not checked: the Dictate button (it needs a voice, and HTTPS on a phone), a
 real phone, and automated browser tests.
@@ -156,6 +161,6 @@ real phone, and automated browser tests.
 
 ```bash
 pip install -e ".[dev]"
-pytest                          # all 1,041 tests, offline
+pytest                          # all 1,074 tests, offline
 pytest tests/test_injection.py  # the hostile-input matrix only
 ```

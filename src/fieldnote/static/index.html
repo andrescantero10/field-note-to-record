@@ -40,6 +40,15 @@
         <button id="confirm-all" type="button" class="main">Confirm all</button>
         <button id="write-crm" type="button" class="main" hidden>Write to CRM</button>
       </div>
+      <div id="quote-area" hidden>
+        <h2>Quote</h2>
+        <label for="discount">Discount in dollars (0 for none)</label>
+        <input id="discount" type="text" inputmode="decimal" maxlength="12" value="0">
+        <div class="buttons">
+          <button id="draft-quote" type="button" class="main">Draft quote</button>
+        </div>
+        <div id="quotes"></div>
+      </div>
       <ul id="candidates"></ul>
     </section>
   </main>

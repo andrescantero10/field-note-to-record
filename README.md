@@ -41,7 +41,7 @@ flowchart LR
 | Note capture, AI suggestions with source spans, phone review | Built |
 | Write to CRM once, with a policy check per record, then lock | Built, against a mock CRM |
 | Pricing engine (line tax, dollar discount, hard stop on a missing price) | Built and tested |
-| Quote draft from a written note, priced by the engine, stored unchangeable | Built in code; no page yet |
+| Quote draft from a written note, priced by the engine, stored unchangeable | Built, on the phone page |
 | Live Zoho CRM client, independent price check, discount approval screen | Not built yet ([what is next](#next-steps)) |
 
 ## Quick start
@@ -55,7 +55,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,041 tests, about 10 seconds
+pytest                      # 1,074 tests, about 12 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -90,7 +90,11 @@ With `LLM_PROVIDER=claude`:
    Both are refused: only the note's author reviews it.
 5. **Write.** Back as *Sales rep*, tap *Write to CRM*. Four records are written
    and the note locks. Tap it again and nothing new is written.
-6. **Hostile note.** Submit `data/sample_notes/hostile_script_tag.txt`. The
+6. **Quote.** Type a discount (for example `500`) and tap *Draft quote*. Every
+   line and total comes from the catalog and the pricing engine; the quote is
+   marked as needing the owner's approval because it has a discount. Try
+   `abc` as the discount: it is refused.
+7. **Hostile note.** Submit `data/sample_notes/hostile_script_tag.txt`. The
    script tag shows as plain text and nothing runs.
 
 ## Configuration
@@ -194,13 +198,12 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Next steps
 
-1. A page button for the quote draft (the code and tests exist).
-2. Independent validation that recomputes every total from
+1. Independent validation that recomputes every total from
    [`docs/PRICING_SPEC.md`](docs/PRICING_SPEC.md) without sharing code with the engine.
-3. The red approval path: a discounted quote needs the owner, never the requester.
-4. Live Zoho CRM client against a Developer Edition org, with a check that
+2. The red approval path: a discounted quote needs the owner, never the requester.
+3. Live Zoho CRM client against a Developer Edition org, with a check that
    refuses any other org.
-5. Audit log export.
+4. Audit log export.
 
 ## How AI was used
 

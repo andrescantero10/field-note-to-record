@@ -27,6 +27,7 @@ flowchart LR
     api --> ext --> llm --> model
     api --> store
     api --> writer --> crm --> zoho
+    api --> quotes
     ext -.checks.-> policy
     store -.checks.-> policy
     writer -.checks before every call.-> policy
@@ -38,8 +39,7 @@ flowchart LR
     quotes --> audit
 ```
 
-Solid arrows are calls. Dotted arrows are policy checks. The quote step is
-built in code and tested; the page does not offer it yet.
+Solid arrows are calls. Dotted arrows are policy checks.
 
 ## Who may talk to whom
 
@@ -160,7 +160,7 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | Write to CRM, once, after a policy check, then lock | Built, against a mock CRM |
 | Live Zoho client (Developer Edition org) | Not built; needs the test org |
 | Pricing engine with line tax and dollar discount | Built and tested |
-| Quote draft from a written deal | Built in code and tested; no page button yet |
+| Quote draft from a written deal | Built: "Draft quote" on the phone page, with a discount box |
 | Independent validation of every total | Not built; must be written from `docs/PRICING_SPEC.md` in a separate session |
 | Red approval path for discounted quotes | Policy rule built; no route or screen yet |
 | Audit export | Not built; `verify()` exists |
