@@ -27,6 +27,7 @@ RESTRICTED = MODEL_SDKS | NETWORK | DYNAMIC_IMPORT
 # File (relative to src/fieldnote/) -> restricted modules it may import.
 ALLOWED = {
     "llm.py": MODEL_SDKS | NETWORK,
+    "crm.py": {"httpx2"},  # the one module that talks to Zoho
 }
 
 
@@ -158,8 +159,8 @@ def test_the_quote_step_cannot_reach_the_model_or_the_crm():
 
 def test_the_crm_adapter_stands_alone():
     # It uses none of the project's other modules: no policy, no model, no
-    # prices, no candidates. And until the live client is built, no network.
+    # prices, no candidates. Its only network library is httpx2, for Zoho.
     source = (SRC / "crm.py").read_text(encoding="utf-8")
     assert imported_own_modules(source) == set()
-    assert imported_modules(source) & RESTRICTED == set()
+    assert imported_modules(source) & RESTRICTED == {"httpx2"}
     assert "api.py" not in CRM_USERS

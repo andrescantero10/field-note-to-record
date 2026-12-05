@@ -37,6 +37,30 @@ def read_env_file(path: str | os.PathLike[str]) -> dict[str, str]:
     return values
 
 
+def update_env_file(path: str | os.PathLike[str], values: Mapping[str, str]) -> None:
+    """Set KEY=value lines in a .env file, keeping every other line as it is.
+
+    A key already in the file is replaced where it stands; a new key is added
+    at the end. The file is written to a temporary file first and then moved
+    into place, and only its owner may read it. Values must be one line.
+    """
+    for key, value in values.items():
+        if not key.isidentifier() or "\n" in value or "\r" in value:
+            raise ValueError(f"cannot write setting {key!r}")
+    target = Path(path)
+    lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
+    remaining = dict(values)
+    for i, line in enumerate(lines):
+        key = line.partition("=")[0].strip()
+        if "=" in line and not line.lstrip().startswith("#") and key in remaining:
+            lines[i] = f"{key}={remaining.pop(key)}"
+    lines += [f"{key}={value}" for key, value in remaining.items()]
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, target)
+
+
 def load_settings(
     env_file: str | os.PathLike[str] = ".env",
     environ: Mapping[str, str] | None = None,

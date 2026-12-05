@@ -17,7 +17,7 @@ flowchart LR
     store["Candidate store<br/>candidates.py"]
     writer["Writer<br/>writer.py"]
     crm["CRM adapter<br/>crm.py"]
-    zoho[("Mock CRM<br/>(Zoho: not yet)")]
+    zoho[("Mock CRM<br/>or Zoho test org")]
     policy{"Policy engine<br/>policy.py + policy_table.py"}
     audit[("Audit log<br/>audit.py")]
     quotes["Quote draft<br/>quotes.py"]
@@ -49,7 +49,7 @@ file and fails the build if a module imports something it may not.
 | Module | Allowed to | Never allowed to |
 |---|---|---|
 | `llm.py` | Call a model (the only module with a model SDK) | Be called with a price; the request carries product ids and names only |
-| `crm.py` | Talk to the CRM (the only CRM adapter) | Check policy itself; it is only called by the writer |
+| `crm.py` | Talk to the CRM (the only CRM adapter, and the only module besides `llm.py` with an HTTP library) | Check policy itself; talk to any Zoho org but the allowed one, or to a production org; send a token anywhere but Zoho's own servers |
 | `writer.py` | Call the CRM adapter, after a policy check for each record | Write a note that is not fully reviewed |
 | `api.py` | Hand requests to the store, extraction and writer | Import the CRM adapter, or hold rules of its own |
 | `pricing.py` | Produce every figure, from `data/catalog.csv` only | Use anything the model returned |
@@ -158,7 +158,7 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | Extraction with source spans and "not stated" | Built (Claude Opus 5.5, or the fake model) |
 | Phone review: confirm, reject, edit, one-by-one rule | Built |
 | Write to CRM, once, after a policy check, then lock | Built, against a mock CRM |
-| Live Zoho client (Developer Edition org) | Not built; needs the test org |
+| Live Zoho client (Developer Edition org) | Built; tried live: an account, contact, deal and task written and linked |
 | Pricing engine with line tax and dollar discount | Built and tested |
 | Quote draft from a written deal | Built: "Draft quote" on the phone page, with a discount box |
 | Independent validation of every total | Not built; must be written from `docs/PRICING_SPEC.md` in a separate session |

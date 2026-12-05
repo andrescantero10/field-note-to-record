@@ -1,0 +1,477 @@
+"""Tests for the live Zoho client, against a fake Zoho server.
+
+httpx2.MockTransport answers every request in memory, the way Zoho's API v8
+documentation says Zoho answers. Nothing here touches the network.
+"""
+
+import json
+from datetime import date
+
+import httpx2
+import pytest
+
+from fieldnote.audit import AuditLog
+from fieldnote.candidates import CandidateStore
+from fieldnote.crm import (
+    DEAL_STAGE,
+    Account,
+    Contact,
+    CrmError,
+    Deal,
+    Task,
+    ZohoCrm,
+    describe_org,
+    exchange_code,
+    get_crm,
+)
+from fieldnote.extraction import check_model_output
+from fieldnote.policy import PolicyEngine
+from fieldnote.policy_table import POLICY_TABLE
+from fieldnote.writer import Writer
+
+ACCOUNTS = "https://accounts.zoho.com"
+API = "https://www.zohoapis.com"
+ORG_ID = "60012345678"
+SECRETS = ("client-secret-XYZ", "refresh-token-ABC", "access-token-1", "access-token-2")
+
+
+class FakeZoho:
+    """Answers like Zoho. Records every request so tests can inspect it."""
+
+    def __init__(self, org_type="developer", org_id=ORG_ID, api_domain=API):
+        self.org_type, self.org_id, self.api_domain = org_type, org_id, api_domain
+        self.requests = []
+        self.tokens_issued = 0
+        self.expire_next = 0       # answer 401 to the next N record calls
+        self.refuse_next = None    # a Zoho error code for the next record call
+        self.next_id = 1000
+        self.down = False
+
+    def __call__(self, request):
+        self.requests.append(request)
+        if self.down:
+            raise httpx2.ConnectError("connection refused for client-secret-XYZ", request=request)
+        url = str(request.url)
+        if url == f"{ACCOUNTS}/oauth/v2/token":
+            return self.token(request)
+        assert request.headers["Authorization"].startswith("Zoho-oauthtoken access-token-")
+        if url == f"{API}/crm/v8/org":
+            return httpx2.Response(200, json={"org": [{"id": self.org_id, "company_name": "Test Org",
+                                                       "type": self.org_type}]})
+        if self.expire_next:
+            self.expire_next -= 1
+            return httpx2.Response(401, json={"code": "INVALID_TOKEN", "status": "error"})
+        if self.refuse_next:
+            code, self.refuse_next = self.refuse_next, None
+            return httpx2.Response(400, json={"data": [{"code": code, "status": "error",
+                                                        "message": "bad", "details": {}}]})
+        self.next_id += 1
+        action = "update" if request.method == "PUT" else "insert"
+        return httpx2.Response(201 if request.method == "POST" else 200, json={"data": [{
+            "code": "SUCCESS", "status": "success", "action": action, "message": "record added",
+            "details": {"id": str(self.next_id), "Created_Time": "2026-12-05T10:00:00-05:00"},
+        }]})
+
+    def token(self, request):
+        form = dict(httpx2.QueryParams(request.content.decode()))
+        if form.get("client_secret") != "client-secret-XYZ":
+            return httpx2.Response(400, json={"error": "invalid_client"})
+        if form["grant_type"] == "authorization_code":
+            if form.get("code") != "1000.goodcode":
+                return httpx2.Response(400, json={"error": "invalid_code"})
+            return httpx2.Response(200, json={"access_token": "access-token-1",
+                                              "refresh_token": "refresh-token-ABC",
+                                              "api_domain": self.api_domain, "token_type": "Bearer",
+                                              "expires_in": 3600})
+        assert form["grant_type"] == "refresh_token" and form["refresh_token"] == "refresh-token-ABC"
+        self.tokens_issued += 1
+        return httpx2.Response(200, json={"access_token": f"access-token-{self.tokens_issued}",
+                                          "api_domain": self.api_domain, "token_type": "Bearer",
+                                          "expires_in": 3600})
+
+    def record_calls(self):
+        """(method, path, body) of every call to the records API."""
+        return [(r.method, r.url.path, json.loads(r.content)) for r in self.requests
+                if r.url.path.startswith("/crm/v8/") and r.url.path != "/crm/v8/org"]
+
+
+def make_client(zoho, allowed_org_id=ORG_ID):
+    return ZohoCrm(client_id="client-id-1", client_secret="client-secret-XYZ",
+                   refresh_token="refresh-token-ABC", allowed_org_id=allowed_org_id,
+                   http=httpx2.Client(transport=httpx2.MockTransport(zoho)))
+
+
+@pytest.fixture
+def zoho():
+    return FakeZoho()
+
+
+@pytest.fixture
+def crm(zoho):
+    client = make_client(zoho)
+    client.connect()
+    yield client
+    client.close()
+
+
+# --- Connecting, and the org check -------------------------------------------------------------
+
+
+def test_connect_checks_the_org_before_anything_else(zoho):
+    client = make_client(zoho)
+
+    org = client.connect()
+
+    assert org == {"id": ORG_ID, "company_name": "Test Org", "type": "developer"}
+    assert [str(r.url) for r in zoho.requests] == [f"{ACCOUNTS}/oauth/v2/token", f"{API}/crm/v8/org"]
+    assert zoho.record_calls() == []
+
+
+def test_a_production_org_is_refused_even_if_its_id_is_allowed():
+    zoho = FakeZoho(org_type="production")
+    client = make_client(zoho)
+
+    with pytest.raises(CrmError, match="production"):
+        client.connect()
+    with pytest.raises(CrmError, match="not connected"):
+        client.save_account(Account("Bayside Packaging"))
+    assert zoho.record_calls() == []
+
+
+def test_a_different_org_is_refused():
+    zoho = FakeZoho(org_id="60099999999")
+    client = make_client(zoho)
+
+    with pytest.raises(CrmError, match="60099999999"):
+        client.connect()
+    with pytest.raises(CrmError):
+        client.save_account(Account("Bayside Packaging"))
+    assert zoho.record_calls() == []
+
+
+def test_nothing_is_sent_before_connect(zoho):
+    client = make_client(zoho)
+    with pytest.raises(CrmError, match="not connected"):
+        client.create_task(Task("Call"))
+    assert zoho.requests == []
+
+
+@pytest.mark.parametrize("api_domain", [
+    "http://www.zohoapis.com",            # not https
+    "https://evil.example.com",           # not Zoho
+    "https://www.zohoapis.com.evil.io",   # Zoho's name inside someone else's domain
+    "https://zohoapis.com.attacker.net",
+    "https://www.zohoapis.com/steal",     # a path
+    "https://www.zohoapis.com:8443",      # another port
+    "",
+])
+def test_a_token_is_never_sent_to_an_address_that_is_not_zoho(api_domain):
+    zoho = FakeZoho(api_domain=api_domain)
+    client = make_client(zoho)
+
+    with pytest.raises(CrmError, match="Zoho's own servers"):
+        client.connect()
+    assert [str(r.url) for r in zoho.requests] == [f"{ACCOUNTS}/oauth/v2/token"]
+
+
+def test_a_wrong_secret_is_reported_with_zohos_code_only():
+    zoho = FakeZoho()
+    client = ZohoCrm(client_id="client-id-1", client_secret="wrong-secret-999",
+                     refresh_token="refresh-token-ABC", allowed_org_id=ORG_ID,
+                     http=httpx2.Client(transport=httpx2.MockTransport(zoho)))
+    with pytest.raises(CrmError) as caught:
+        client.connect()
+    assert "invalid_client" in str(caught.value)
+    assert "wrong-secret-999" not in str(caught.value)
+
+
+def test_secrets_never_appear_in_errors_or_in_the_client_itself(zoho):
+    client = make_client(zoho)
+    client.connect()
+    zoho.down = True  # the error Zoho's library raises even mentions the secret
+    with pytest.raises(CrmError) as caught:
+        client.save_account(Account("Bayside Packaging"))
+
+    shown = str(caught.value) + repr(caught.value) + repr(client)
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    for secret in SECRETS:
+        assert secret not in shown
+
+
+# --- The four actions --------------------------------------------------------------------------
+
+
+def test_save_an_account(crm, zoho):
+    account_id = crm.save_account(Account("Bayside Packaging"))
+
+    assert account_id == "1001"
+    (call,) = zoho.record_calls()
+    assert call == ("POST", "/crm/v8/Accounts", {"data": [{"Account_Name": "Bayside Packaging"}]})
+    assert zoho.requests[-1].headers["Authorization"] == "Zoho-oauthtoken access-token-1"
+
+
+def test_update_a_record_by_its_id(crm, zoho):
+    assert crm.save_account(Account("Bayside Packaging LLC"), existing_id="5551234") == "1001"
+    assert zoho.record_calls() == [
+        ("PUT", "/crm/v8/Accounts/5551234", {"data": [{"Account_Name": "Bayside Packaging LLC"}]})]
+
+
+@pytest.mark.parametrize("bad_id", ["mock-12", "12; DROP", "", "../org"])
+def test_an_id_that_is_not_a_zoho_id_is_refused(crm, zoho, bad_id):
+    with pytest.raises(CrmError):
+        crm.save_account(Account("Bayside Packaging"), existing_id=bad_id)
+    assert zoho.record_calls() == []
+
+
+def test_save_a_contact_with_an_email_uses_the_email_to_find_it(crm, zoho):
+    crm.save_contact(Contact("Priya Shah", email="priya@northgatefoods.example", phone="555-0142",
+                             account_id="1001"))
+
+    assert zoho.record_calls() == [("POST", "/crm/v8/Contacts/upsert", {
+        "data": [{"First_Name": "Priya", "Last_Name": "Shah", "Email": "priya@northgatefoods.example",
+                  "Phone": "555-0142", "Account_Name": {"id": "1001"}}],
+        "duplicate_check_fields": ["Email"],
+    })]
+
+
+def test_a_contact_without_an_email_is_inserted_and_one_word_is_the_last_name(crm, zoho):
+    crm.save_contact(Contact("Dana"))
+    assert zoho.record_calls() == [("POST", "/crm/v8/Contacts", {"data": [{"Last_Name": "Dana"}]})]
+
+
+def test_save_a_deal(crm, zoho):
+    crm.save_deal(Deal("Bayside Packaging - 2026-11-16", account_id="1001", contact_id="1002"))
+    assert zoho.record_calls() == [("POST", "/crm/v8/Deals", {"data": [{
+        "Deal_Name": "Bayside Packaging - 2026-11-16", "Stage": DEAL_STAGE,
+        "Account_Name": {"id": "1001"}, "Contact_Name": {"id": "1002"}}]})]
+
+
+def test_create_a_task_linked_to_its_deal_and_contact(crm, zoho):
+    crm.create_task(Task("Call her", due_date=date(2026, 11, 20), deal_id="1003", contact_id="1002"))
+    assert zoho.record_calls() == [("POST", "/crm/v8/Tasks", {"data": [{
+        "Subject": "Call her", "Due_Date": "2026-11-20", "What_Id": {"id": "1003"},
+        "$se_module": "Deals", "Who_Id": {"id": "1002"}}]})]
+
+
+def test_each_action_takes_only_its_own_kind_of_record(crm, zoho):
+    for call in (lambda: crm.save_account(Contact("x")), lambda: crm.save_contact(Account("x")),
+                 lambda: crm.save_deal({"name": "x"}), lambda: crm.create_task(Deal("x"))):
+        with pytest.raises(TypeError):
+            call()
+    assert zoho.record_calls() == []
+
+
+# --- When Zoho says no -------------------------------------------------------------------------
+
+
+def test_an_expired_token_is_refreshed_once(crm, zoho):
+    zoho.expire_next = 1
+    assert crm.save_account(Account("Bayside Packaging")) == "1001"
+    assert zoho.tokens_issued == 2
+    assert zoho.requests[-1].headers["Authorization"] == "Zoho-oauthtoken access-token-2"
+
+
+def test_a_token_that_stays_refused_is_an_error(crm, zoho):
+    zoho.expire_next = 2
+    with pytest.raises(CrmError, match="INVALID_TOKEN"):
+        crm.save_account(Account("Bayside Packaging"))
+
+
+def test_a_refused_record_is_an_error_with_zohos_code(crm, zoho):
+    zoho.refuse_next = "MANDATORY_NOT_FOUND"
+    with pytest.raises(CrmError, match="MANDATORY_NOT_FOUND"):
+        crm.save_deal(Deal("Deal"))
+
+
+def test_an_unreadable_answer_is_an_error(zoho):
+    def broken(request):
+        if "oauth" in str(request.url) or str(request.url).endswith("/org"):
+            return zoho(request)
+        return httpx2.Response(500, text="<html>oops</html>")
+    client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
+                     allowed_org_id=ORG_ID, http=httpx2.Client(transport=httpx2.MockTransport(broken)))
+    client.connect()
+    with pytest.raises(CrmError, match="unreadable"):
+        client.save_account(Account("x"))
+
+
+# --- The one-time setup helpers ----------------------------------------------------------------
+
+
+def test_exchange_code_returns_the_tokens_and_the_api_address(zoho):
+    http = httpx2.Client(transport=httpx2.MockTransport(zoho))
+    tokens = exchange_code("1000.goodcode", client_id="client-id-1", client_secret="client-secret-XYZ",
+                           http=http)
+    assert tokens == {"refresh_token": "refresh-token-ABC", "access_token": "access-token-1",
+                      "api_domain": API}
+    form = dict(httpx2.QueryParams(zoho.requests[0].content.decode()))
+    assert form["grant_type"] == "authorization_code" and form["code"] == "1000.goodcode"
+
+
+def test_an_expired_code_is_reported(zoho):
+    http = httpx2.Client(transport=httpx2.MockTransport(zoho))
+    with pytest.raises(CrmError, match="invalid_code"):
+        exchange_code("1000.oldcode", client_id="c", client_secret="client-secret-XYZ", http=http)
+
+
+def test_describe_org(zoho):
+    http = httpx2.Client(transport=httpx2.MockTransport(zoho))
+    assert describe_org(API, "access-token-1", http) == {
+        "id": ORG_ID, "company_name": "Test Org", "type": "developer"}
+
+
+def test_get_crm_in_live_mode_connects_and_checks_the_org(monkeypatch, tmp_path):
+    zoho = FakeZoho(org_id="60099999999")
+    real_client = httpx2.Client
+    monkeypatch.setattr(httpx2, "Client", lambda **kw: real_client(transport=httpx2.MockTransport(zoho)))
+    env = {"ZOHO_MODE": "live", "ZOHO_CLIENT_ID": "c", "ZOHO_CLIENT_SECRET": "client-secret-XYZ",
+           "ZOHO_REFRESH_TOKEN": "refresh-token-ABC", "ZOHO_ALLOWED_ORG_ID": ORG_ID}
+
+    with pytest.raises(CrmError, match="not the org named"):
+        get_crm(env, tmp_path / "x.db")
+
+    zoho.org_id = ORG_ID
+    client = get_crm(env, tmp_path / "x.db")
+    assert isinstance(client, ZohoCrm) and client.org["id"] == ORG_ID
+    client.close()
+
+
+# --- The writer, end to end, against the fake Zoho ---------------------------------------------
+
+
+def test_the_writer_sends_a_reviewed_note_to_zoho_once(crm, zoho, tmp_path):
+    products = {"ARM-6KG": "Collaborative arm 6-axis 6 kg payload"}
+    note_text = "Met Priya Shah at Northgate Foods. They want 2 ARM-6KG. Call her Friday."
+    answer = json.dumps({
+        "account": {"name": {"value": "Northgate Foods", "quote": "Northgate Foods", "kind": "observed"}},
+        "contact": {"name": {"value": "Priya Shah", "quote": "Priya Shah", "kind": "observed"},
+                    "email": None, "phone": None},
+        "items": [{"product_id": "ARM-6KG", "quantity": 2, "quote": "2 ARM-6KG", "kind": "customer_stated"}],
+        "commitments": [],
+        "task": {"subject": {"value": "Call her Friday", "quote": "Call her Friday", "kind": "observed"},
+                 "due": None},
+    })
+    db = tmp_path / "app.db"
+    with AuditLog(db) as audit:
+        policy = PolicyEngine(audit, POLICY_TABLE)
+        with CandidateStore(db, policy=policy, audit=audit, product_names=products) as store, \
+                Writer(db, store=store, crm=crm, policy=policy, audit=audit) as writer:
+            note = store.submit_note(note_text, "sales_rep")
+            store.save_extraction(note.id, check_model_output(note_text, answer, products))
+            store.confirm_all(note.id, "sales_rep")
+            for c in store.candidates(note.id):
+                if c.state == "pending":
+                    store.confirm(c.id, "sales_rep")
+
+            first = writer.write_note(note.id, "sales_rep")
+            again = writer.write_note(note.id, "sales_rep")
+
+    assert [m for m, _, _ in zoho.record_calls()] == ["POST", "POST", "POST", "POST"]
+    assert [p for _, p, _ in zoho.record_calls()] == [
+        "/crm/v8/Accounts", "/crm/v8/Contacts", "/crm/v8/Deals", "/crm/v8/Tasks"]
+    account_id, contact_id, deal_id, _ = [r.crm_id for r in first.records]
+    assert zoho.record_calls()[2][2]["data"][0]["Account_Name"] == {"id": account_id}
+    assert zoho.record_calls()[3][2]["data"][0]["What_Id"] == {"id": deal_id}
+    assert [r.result for r in again.records] == ["already written"] * 4  # Zoho was not called again
+    assert len(zoho.record_calls()) == 4
+
+
+@pytest.mark.parametrize("accounts_url", [
+    "https://accounts.zoho.com.evil.io", "http://accounts.zoho.com", "https://evil.com",
+    "https://accounts.zoho.com/oauth",
+])
+def test_secrets_are_never_sent_to_an_accounts_address_that_is_not_zoho(accounts_url):
+    zoho = FakeZoho()
+    client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
+                     allowed_org_id=ORG_ID, accounts_url=accounts_url,
+                     http=httpx2.Client(transport=httpx2.MockTransport(zoho)))
+    with pytest.raises(CrmError, match="Zoho's own servers"):
+        client.connect()
+    assert zoho.requests == []  # nothing was sent at all
+
+
+@pytest.mark.parametrize("api_domain", ["https://www.zohoapis.eu", "https://developer.zohoapis.com",
+                                        "https://sandbox.zohoapis.com.au"])
+def test_zohos_real_data_center_addresses_are_accepted(api_domain):
+    from fieldnote.crm import _check_zoho_url
+    assert _check_zoho_url(api_domain, "api", "x") == api_domain
+
+
+def test_the_app_will_not_start_pointed_at_the_wrong_org(monkeypatch, tmp_path):
+    from fieldnote import main
+    zoho = FakeZoho(org_type="production")
+    real_client = httpx2.Client
+    monkeypatch.setattr(httpx2, "Client", lambda **kw: real_client(transport=httpx2.MockTransport(zoho)))
+    settings = {"LLM_PROVIDER": "fake", "DATABASE_PATH": str(tmp_path / "x.db"), "ZOHO_MODE": "live",
+                "ZOHO_CLIENT_ID": "c", "ZOHO_CLIENT_SECRET": "client-secret-XYZ",
+                "ZOHO_REFRESH_TOKEN": "refresh-token-ABC", "ZOHO_ALLOWED_ORG_ID": ORG_ID}
+
+    with pytest.raises(CrmError, match="production"):
+        main.build_app(settings, main.ROOT)
+
+    zoho.org_type = "developer"
+    assert main.build_app(settings, main.ROOT) is not None
+
+
+def test_a_refusal_that_names_an_existing_record_is_still_a_refusal(zoho):
+    # Zoho's DUPLICATE_DATA error carries the id of the record it clashed
+    # with. That id must not be taken as the id of a record we saved.
+    def duplicate(request):
+        if "oauth" in str(request.url) or str(request.url).endswith("/org"):
+            return zoho(request)
+        return httpx2.Response(400, json={"data": [{"code": "DUPLICATE_DATA", "status": "error",
+                                                    "message": "duplicate data",
+                                                    "details": {"api_name": "Email", "id": "5559999"}}]})
+    client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
+                     allowed_org_id=ORG_ID, http=httpx2.Client(transport=httpx2.MockTransport(duplicate)))
+    client.connect()
+    with pytest.raises(CrmError, match="DUPLICATE_DATA"):
+        client.save_contact(Contact("Dana", email="dana@bayside.example"))
+
+
+def test_developer_api_domain():
+    from fieldnote.crm import developer_api_domain
+    assert developer_api_domain("https://www.zohoapis.com") == "https://developer.zohoapis.com"
+    assert developer_api_domain("https://www.zohoapis.eu") == "https://developer.zohoapis.eu"
+    with pytest.raises(CrmError):
+        developer_api_domain("https://evil.example.com")
+
+
+def test_an_api_domain_setting_overrides_the_token_answer():
+    zoho = FakeZoho(api_domain="https://www.zohoapis.com")
+    seen = []
+
+    def at_developer_address(request):
+        seen.append(str(request.url))
+        if request.url.host == "developer.zohoapis.com":
+            # Zoho's developer server answers like the regular one in the fake.
+            request = httpx2.Request(request.method, str(request.url).replace("developer.", "www."),
+                                     headers=request.headers, content=request.content)
+        elif request.url.host == "www.zohoapis.com":
+            return httpx2.Response(401, json={"code": "INVALID_TOKEN"})
+        return zoho(request)
+
+    client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
+                     allowed_org_id=ORG_ID, api_domain="https://developer.zohoapis.com",
+                     http=httpx2.Client(transport=httpx2.MockTransport(at_developer_address)))
+    client.connect()
+    assert client.save_account(Account("Bayside Packaging"))
+    assert all("www.zohoapis.com" not in url for url in seen)
+
+
+def test_an_api_domain_setting_that_is_not_zoho_is_refused():
+    with pytest.raises(CrmError, match="Zoho's own servers"):
+        ZohoCrm(client_id="c", client_secret="s", refresh_token="r", allowed_org_id=ORG_ID,
+                api_domain="https://evil.example.com")
+
+
+def test_a_failed_org_read_says_why_without_secrets(zoho):
+    def refuses_org(request):
+        if str(request.url).endswith("/org"):
+            return httpx2.Response(401, json={"code": "OAUTH_SCOPE_MISMATCH", "status": "error"})
+        return zoho(request)
+    http = httpx2.Client(transport=httpx2.MockTransport(refuses_org))
+    with pytest.raises(CrmError) as caught:
+        describe_org(API, "access-token-1", http)
+    assert "HTTP 401" in str(caught.value) and "OAUTH_SCOPE_MISMATCH" in str(caught.value)
+    assert "access-token-1" not in str(caught.value)

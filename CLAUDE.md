@@ -83,7 +83,8 @@ holds real company details: never commit it or copy from it into a tracked file.
 | `scripts/try_extraction.py` | Manual check: run one extraction and print the result |
 | `src/fieldnote/extraction.py` | Note to checked candidates: spans computed by code, whitelist of keys, no prices |
 | `src/fieldnote/candidates.py` | Candidate store: notes, suggestions, confirm/reject/edit, one-by-one rule, author-only rule, lock |
-| `src/fieldnote/crm.py` | CRM adapter: the only module that may talk to Zoho; four actions; mock client (live not built) |
+| `src/fieldnote/crm.py` | CRM adapter: the only module that may talk to Zoho; four actions; mock client and live Zoho client (org check: allowed org only, never production) |
+| `scripts/zoho_connect.py` | One-time setup: trades a Zoho code for a refresh token, shows the org, saves settings to `.env` |
 | `src/fieldnote/writer.py` | Writer: the one module that calls the CRM adapter; policy check before every call; never writes twice; locks the note |
 | `src/fieldnote/api.py` | Web API (FastAPI): routes over the store, extraction and writer; holds no rules of its own; never imports `crm` |
 | `src/fieldnote/main.py` | Starts the web API from `.env` (`uvicorn --factory fieldnote.main:app`) |

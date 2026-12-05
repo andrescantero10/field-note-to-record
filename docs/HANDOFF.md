@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1074 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1127 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -48,7 +48,8 @@ trusting this section.
 | `ed17f62` | Task 11b: `POST /notes/{id}/write`, the page button |
 | `bcbb907` | Repo docs: README, `docs/architecture.md`, `docs/VALIDATION.md`, CONTRIBUTING, CI |
 | `5d9d0cf` | Task 13a: `quotes.py` |
-| "Add quote to the page" (see `git log`) | Task 13b: quote routes and page area |
+| `038f7b6` | Task 13b: quote routes and page area |
+| "Add live Zoho client" (see `git log`) | Task 10b: `ZohoCrm`, `scripts/zoho_connect.py` |
 
 Each built task has an "As built" block under its heading in section 7. Read
 the block before touching that module; it lists what later tasks depend on.
@@ -97,27 +98,16 @@ test counts, requirement status, and the "Next steps" list. The report's
 editable copy is a Markdown file on the developer's computer (outside the
 repo); it names the real company, so nothing from it goes into the repo.
 
-**Next: Task 10b (live Zoho) if the developer's Developer Edition org exists,
-otherwise Task 14 (validation, fresh session) and Task 15 (red approval).**
-Task 13 is done (13a module, 13b route and page; see "As built" under Task 13).
-On 2026-12-05 the AI opened Zoho's sign-up for the free Developer Edition in
-the app's built-in browser (not his Chrome, which is signed in to the
-company's real Zoho), for him to create a **personal** account. Long term the
-company wants to use the app on its own CRM: the agreed path is Developer
-Edition now, then a Zoho Sandbox in the company org (an owner decision), then
-production with the owner's sign-off, a real login, and consent for sending
-note text to the model.
-
-Task 10b (the live Zoho client) waits until the developer says he has created
-the free Zoho Developer Edition org, with a personal account that has no access
-to the company's CRM. He was given the steps on 2026-11-16. Do not start it
-before that, and read Zoho's current API documentation first.
+**Next: the Solution Design Report (due 2026-12-06), then Task 14
+(validation, fresh session) and Task 15 (red approval).** Tasks 10b, 11 and 13
+are done; see their "As built" blocks in section 7.
 
 Follow the usual workflow: short plan, wait for "go".
 
-To look at the page without paid calls, run the server with the fake model
-(every field comes back "not stated"):
-`LLM_PROVIDER=fake DATABASE_PATH=<scratch>/try.db .venv/bin/uvicorn --factory fieldnote.main:app`
+To look at the page without paid calls or Zoho writes, run the server with
+the fake model and the mock CRM (the developer's `.env` says `claude` and
+`live`; environment variables override it):
+`LLM_PROVIDER=fake ZOHO_MODE=mock DATABASE_PATH=<scratch>/try.db .venv/bin/uvicorn --factory fieldnote.main:app`
 and open `http://127.0.0.1:8000/`. For a free check with real-looking
 suggestions, write a scratch script that calls `create_app` with a
 `FakeProvider` whose responder quotes words from the note (not committed; the
@@ -678,6 +668,39 @@ Add `fastapi`, `uvicorn` and `httpx` (needed by the test client) in this task.
 - Case-insensitive email matching and "links must exist" are assumptions about
   the real CRM. Check both against the Developer Edition org in 10b.
 
+**As built, 10b (live Zoho client), 2026-12-05.** `ZohoCrm` in `crm.py`,
+`scripts/zoho_connect.py`, `tests/test_zoho.py`.
+- The developer's org: a free Developer Edition, "Field Note Test Org", made
+  with a **personal** Zoho account in the app's built-in browser (his Chrome
+  is signed in to the company's real Zoho). `.env` now holds `ZOHO_MODE=live`
+  and the Zoho settings. Never read it.
+- `connect()` refreshes the token, reads `GET {api}/crm/v8/org`, and refuses
+  a `production` org and any id but `ZOHO_ALLOWED_ORG_ID`. `get_crm` calls it,
+  `main.build_app` calls it at startup in live mode, and the writer opens a
+  new client (so a new check) for every write.
+- **Developer Edition orgs answer on `https://developer.zohoapis.com`**, not
+  the `api_domain` in the token answer (that one returned HTTP 401). The
+  helper tries both and saves the working one as `ZOHO_API_DOMAIN`, which
+  overrides the token answer.
+- Tokens go only to `accounts.zoho.<dc>` and `*.zohoapis.<dc>` (exact
+  endings; a look-alike host is refused). Errors carry Zoho's code, never a
+  token or the secret; network errors are raised `from None`.
+- Records: Accounts `Account_Name`; Contacts `First_Name`/`Last_Name` (split
+  on the last space), `Email`, `Phone`, `Account_Name` lookup, upsert on
+  `Email` when there is one; Deals `Deal_Name`, `Stage: "Qualification"`,
+  `Account_Name` and `Contact_Name` lookups; Tasks `Subject`, `Due_Date`,
+  `What_Id` + `$se_module: "Deals"`, `Who_Id`. Update by id is `PUT`. All
+  were accepted live.
+- Scopes: CREATE, READ, UPDATE on accounts, contacts, deals, tasks, and
+  `ZohoCRM.org.READ`. No delete.
+- Setup lessons: a code works once and expires in minutes (the helper now
+  asks for a new code on `invalid_code` without starting over); the
+  developer once pasted his Client Secret into the chat, so treat that
+  secret as exposed and recreate the Self Client before the org holds
+  anything real. Failed tries left unused refresh tokens in his Zoho account.
+- Next for real company use: a Zoho sandbox in the company org (owner's
+  decision), a real login, consent for sending notes to the model.
+
 **Plan for 10b (the live client). Not started; waits for the developer.**
 What he was told to do (2026-11-16), in his words "exactly what to do":
 1. Now: sign up for the free Developer Edition at `developers.zoho.com/crm/`,
@@ -993,7 +1016,7 @@ Ask each one when its task starts, with the recommendation, not before.
 
 | When | Question | Recommendation |
 |---|---|---|
-| Task 10b | Has the free Zoho Developer Edition org been created? | He has the steps (section 7, Task 10). Wait for "the Zoho test org is ready". The mock covers everything until then. |
+| Later | Move toward the company CRM | Sandbox in the company org first; the owner decides. Recreate the Self Client (its secret was pasted in chat once). |
 | Task 13 | May a quote be drafted before the note is written to the CRM? | No: only for a locked note, so its items cannot change. |
 | Task 13 | Who may draft a quote for a note? | Its author, the same rule as reviewing. |
 | Task 15 | How does the owner see what is waiting for his approval? | A short list on the page when acting as owner. |

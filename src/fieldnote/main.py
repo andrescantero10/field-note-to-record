@@ -26,9 +26,12 @@ DEFAULT_DATABASE = "fieldnote.db"
 def build_app(settings: Mapping[str, str], root: Path) -> FastAPI:
     """Build the app from settings. root is the folder that holds data/."""
     # Refuse to start with a CRM mode we cannot run, rather than find out at
-    # the first write.
-    crm_mode(settings)
+    # the first write. In live mode, connect once now: that runs the org check,
+    # so the app will not start pointed at the wrong Zoho org. Every write
+    # connects and checks again.
     db_path = settings.get("DATABASE_PATH") or root / DEFAULT_DATABASE
+    if crm_mode(settings) == "live":
+        get_crm(settings, db_path).close()
     return create_app(
         db_path=db_path,
         provider=get_provider(settings),

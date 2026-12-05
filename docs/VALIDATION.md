@@ -8,10 +8,11 @@ Solution Design Report.
 
 | Evidence | Result |
 |---|---|
-| Automated tests | **1,074 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
+| Automated tests | **1,127 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
 | Hostile inputs | 10 sample notes × 11 hostile model answers, run three ways (330 runs): nothing bad happened in any of them |
 | Deliberate breaks ("mutation checks") | Over 130 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
-| Real model calls | 3 calls to Claude Opus 5.5 with invented notes; one result led to a code change |
+| Real model calls | 4 calls to Claude Opus 5.5 with invented notes; one result led to a code change |
+| Real CRM | Records written to a Zoho CRM Developer Edition org and checked in Zoho |
 | Manual checks | The phone page driven in a real browser at phone size, normal and failure paths |
 
 ## The test suites
@@ -23,6 +24,7 @@ Solution Design Report.
 | `test_extraction.py` | 78 | Spans come from the note, "not stated" when absent, only allowed keys survive, no prices |
 | `test_candidates.py` | 66 | Confirm, reject, edit; the one-by-one rule; the author-only rule; the lock |
 | `test_crm.py` | 62 | The CRM adapter has four actions only; the mock behaves like the real CRM |
+| `test_zoho.py` | 46 | The live Zoho client against a fake Zoho: the org check, tokens only to Zoho's servers, record shapes, refusals, retry on an expired token |
 | `test_page.py` | 53 | The page never turns text into code and loads nothing from another site |
 | `test_llm.py` | 49 | The model adapter, its fake, and how model errors are handled |
 | `test_catalog.py` | 40 | Dated prices, discontinued and future products, hard stops |
@@ -32,7 +34,7 @@ Solution Design Report.
 | `test_boundaries.py` | 36 | Which module may import a model SDK, an HTTP library or the CRM adapter |
 | `test_policy.py` | 28 | Green, yellow, red; unknown types refused; self-approval refused |
 | `test_audit.py` | 19 | Append-only log; the hash chain detects an edited entry |
-| `test_policy_table.py`, `test_config.py`, `test_smoke.py` | 11 | The real policy table, settings loading, the package imports |
+| `test_policy_table.py`, `test_config.py`, `test_smoke.py` | 18 | The real policy table, settings loading, the package imports |
 
 ## Requirements traced to evidence
 
@@ -53,6 +55,7 @@ stated), **Not built**.
 | FR-17 | Nothing written without an explicit confirmation | Built | `test_writer.py`, `test_injection.py` |
 | FR-18 | Promises and low-confidence values need their own confirm | Built | `test_candidates.py`, `test_api.py` |
 | FR-21 | A partial write failure is reported, with a safe retry | Partial: the failure is logged and a retry continues without duplicates; the page does not list which records succeeded | `test_writer.py`, `test_api.py` |
+| FR-19 | Records are written under the salesperson's own Zoho identity | Partial: written to Zoho under the Self Client's user, not per salesperson | `test_zoho.py`; live check |
 | FR-23 | Nothing is ever sent outside the company | Built: no such path exists | `test_crm.py`, `test_boundaries.py` |
 | FR-24 | No figure is produced or seen by a model | Built | `test_extraction.py`, `test_injection.py`, `test_llm.py` |
 | FR-26 | No mode records a conversation | Built: one typed or dictated note | Code review; page |
@@ -74,8 +77,9 @@ stated), **Not built**.
 | NFR-35 | Zero duplicate records from one request | Built for CRM writes | `test_writer.py` |
 | NFR-38 | Injection cases tested on every change | Built | `test_injection.py` |
 | NFR-40 | The model sits behind an adapter | Built | `test_llm.py`, `test_boundaries.py` |
+| NFR-17 | Zoho writes use the narrowest scopes, no delete or admin | Built: create, read and update on four modules, read the org; no delete | `scripts/zoho_connect.py`; `test_zoho.py` |
 | NFR-16 | Individual authenticated accounts | Not built: the acting user is a header; stated in the README | — |
-| FR-01 to FR-04, FR-10 to FR-12, FR-19, FR-20, FR-22 | Audio capture, offline mode, matching against Zoho records, writing as the user's own Zoho identity | Not built (cut, or waiting for the Zoho test org) | `docs/CHANGES.md` |
+| FR-01 to FR-04, FR-10 to FR-12, FR-20, FR-22 | Audio capture, offline mode, matching against existing Zoho records, back-references in Zoho | Not built (cut from the prototype) | `docs/CHANGES.md` |
 
 ## Hostile inputs
 
@@ -122,6 +126,7 @@ show the tests notice. Examples, and the counts recorded per task in
 | Writer | 17 | the policy answer ignored; a task created twice |
 | Write button | 7 | the write done as the note's author whoever taps; the CRM's error shown |
 | Quote draft | 16 | a missing price skipped instead of stopping; money stored as a float; any text accepted as a discount |
+| Live Zoho client | 11 | a production org accepted; any org id accepted; look-alike Zoho addresses accepted; a refused record counted as saved |
 
 Two breaks were not caught and both were examined: one did not actually change
 behavior (the mock CRM closes itself), so a real version was run and caught;
@@ -154,6 +159,19 @@ Done at phone size with a free canned model answer:
   $43,582.50, as in the pricing spec; a discount of `abc` and a quote by the
   owner are refused; the quote fits a 375 px screen with no sideways scrolling
 
+## Live check against a real Zoho CRM test org
+
+On 2026-12-05 the app was connected to a free Zoho CRM Developer Edition org
+("Field Note Test Org", type `developer`). The setup helper showed the org
+before saving anything; Zoho's regular API address refused the token (HTTP
+401) and the developer address worked, which is why the address is saved.
+
+| Check | Result |
+|---|---|
+| App start in live mode | Connected and confirmed the org before accepting any write |
+| Note typed with the fake model, fields filled in by hand, "Write to CRM" | Account, contact (with email) and task created in Zoho, linked to the account |
+| Invented note read by Claude, with two products, "Write to CRM" | Account, contact, deal and task created; the deal at the "Qualification" stage, linked to the account and contact, with no amount |
+
 Not checked: the Dictate button (it needs a voice, and HTTPS on a phone), a
 real phone, and automated browser tests.
 
@@ -161,6 +179,6 @@ real phone, and automated browser tests.
 
 ```bash
 pip install -e ".[dev]"
-pytest                          # all 1,074 tests, offline
+pytest                          # all 1,127 tests, offline
 pytest tests/test_injection.py  # the hostile-input matrix only
 ```

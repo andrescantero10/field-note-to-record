@@ -410,10 +410,15 @@ def test_mock_is_the_default_mode(db_path):
     client.close()
 
 
-def test_live_mode_is_refused_until_it_is_built(db_path):
-    for call in (lambda: crm_mode({"ZOHO_MODE": "live"}), lambda: get_crm({"ZOHO_MODE": "live"}, db_path)):
-        with pytest.raises(NotImplementedError, match="not built yet"):
+def test_live_mode_needs_every_setting_and_names_only_the_missing_ones(db_path):
+    env = {"ZOHO_MODE": "live", "ZOHO_CLIENT_ID": "id-123", "ZOHO_CLIENT_SECRET": "s3cret-value"}
+    for call in (lambda: crm_mode(env), lambda: get_crm(env, db_path)):
+        with pytest.raises(ValueError) as caught:
             call()
+        message = str(caught.value)
+        assert "ZOHO_REFRESH_TOKEN" in message and "ZOHO_ALLOWED_ORG_ID" in message
+        assert "ZOHO_CLIENT_ID" not in message  # it was given
+        assert "s3cret-value" not in message and "id-123" not in message
 
 
 @pytest.mark.parametrize("mode", ["", "Mock", "MOCK", " mock", "fake", "production", "liev"])
@@ -425,7 +430,7 @@ def test_an_unknown_mode_is_an_error_never_a_silent_mock(db_path, mode):
         assert "s3cret-value" not in str(caught.value) and "tok-123" not in str(caught.value)
 
 
-@pytest.mark.parametrize("mode, error", [("live", NotImplementedError), ("liev", ValueError)])
+@pytest.mark.parametrize("mode, error", [("live", ValueError), ("liev", ValueError)])
 def test_the_app_refuses_to_start_in_a_mode_it_cannot_run(tmp_path, mode, error):
     root = main.ROOT
     settings_ = {"LLM_PROVIDER": "fake", "DATABASE_PATH": str(tmp_path / "x.db"), "ZOHO_MODE": mode}

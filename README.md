@@ -39,10 +39,11 @@ flowchart LR
 | Part | Status |
 |---|---|
 | Note capture, AI suggestions with source spans, phone review | Built |
-| Write to CRM once, with a policy check per record, then lock | Built, against a mock CRM |
+| Write to CRM once, with a policy check per record, then lock | Built: a mock CRM by default, or a real Zoho CRM test org |
 | Pricing engine (line tax, dollar discount, hard stop on a missing price) | Built and tested |
 | Quote draft from a written note, priced by the engine, stored unchangeable | Built, on the phone page |
-| Live Zoho CRM client, independent price check, discount approval screen | Not built yet ([what is next](#next-steps)) |
+| Live Zoho CRM client, refusing any org but the approved test org | Built and tried on a Zoho Developer Edition org |
+| Independent price check, discount approval screen | Not built yet ([what is next](#next-steps)) |
 
 ## Quick start
 
@@ -55,7 +56,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,074 tests, about 12 seconds
+pytest                      # 1,127 tests, about 13 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -73,6 +74,26 @@ ANTHROPIC_API_KEY=your-key
 
 That makes a real, paid call per note (a few cents with the default model) and
 sends the note's text to Anthropic, so use invented notes only.
+
+### Writing to a real Zoho CRM (optional)
+
+By default "Write to CRM" writes to a mock CRM in the local database. To write
+to a real Zoho CRM **test** org instead:
+
+1. Create a free Zoho CRM Developer Edition org at
+   <https://developer.zoho.com/crm/> with a personal account.
+2. In <https://api-console.zoho.com> (same account), create a **Self Client**.
+3. Run the helper and follow its prompts. It asks for the Client ID, the
+   Client Secret and a one-time code (the secret and code are hidden while you
+   type), shows which org the token belongs to, refuses a production org, and
+   saves everything to `.env`:
+
+   ```bash
+   python scripts/zoho_connect.py
+   ```
+
+From then on the app checks the org every time it connects and refuses to
+start or write if it is not the approved test org.
 
 ## A five-minute demo
 
@@ -107,7 +128,10 @@ Nothing secret is stored in the repository.
 | `LLM_PROVIDER` | `fake` | `fake` (offline, reads nothing) or `claude` (real, paid) |
 | `LLM_MODEL` | `claude-opus-5-5` | The Claude model, if `claude` |
 | `ANTHROPIC_API_KEY` | empty | Needed only for `claude` |
-| `ZOHO_MODE` | `mock` | `mock` keeps the CRM in the local database. `live` is not built yet, so the app refuses to start with it |
+| `ZOHO_MODE` | `mock` | `mock` keeps the CRM in the local database; `live` writes to the Zoho test org |
+| `ZOHO_CLIENT_ID`, `ZOHO_CLIENT_SECRET`, `ZOHO_REFRESH_TOKEN` | empty | Zoho credentials, filled in by `scripts/zoho_connect.py` |
+| `ZOHO_ALLOWED_ORG_ID` | empty | The only Zoho org the app will talk to |
+| `ZOHO_API_DOMAIN` | empty | Zoho's API address for the org; Developer Edition orgs use `https://developer.zohoapis.com` |
 | `DATABASE_PATH` | `./fieldnote.db` | The one SQLite file for notes, suggestions, the audit log and the mock CRM |
 
 ## Tests
@@ -130,7 +154,7 @@ phone page ──HTTP──▶ web API ──▶ extraction ──▶ model adap
                         ├──▶ candidate store ──┐
                         │                      ├──▶ policy engine ──▶ audit log
                         └──▶ writer ───────────┘
-                               └──▶ CRM adapter ──▶ mock CRM (Zoho later)
+                               └──▶ CRM adapter ──▶ mock CRM, or Zoho test org (org checked)
 
 quotes ──▶ pricing engine + catalog   (every figure; no model involved)
 ```
@@ -146,7 +170,8 @@ where each rule is enforced are in [`docs/architecture.md`](docs/architecture.md
 | `src/fieldnote/static/` | The phone page (plain HTML, CSS, JavaScript) |
 | `src/fieldnote/llm.py`, `extraction.py` | Model adapter; turns a note into checked suggestions |
 | `src/fieldnote/candidates.py` | Suggestions and the reviewer's decisions |
-| `src/fieldnote/writer.py`, `crm.py` | Writes reviewed notes to the CRM; the CRM adapter and its mock |
+| `src/fieldnote/writer.py`, `crm.py` | Writes reviewed notes to the CRM; the CRM adapter (mock and live Zoho) |
+| `scripts/zoho_connect.py` | One-time Zoho setup helper |
 | `src/fieldnote/policy.py`, `policy_table.py` | The color table and the engine that applies it |
 | `src/fieldnote/audit.py` | Append-only audit log with a hash chain |
 | `src/fieldnote/pricing.py`, `catalog.py` | Pricing engine and dated product catalog |
@@ -175,7 +200,11 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
   needs HTTPS. It has not been tested; the keyboard's own mic key works anywhere.
 
 **CRM**
-- Only the mock CRM exists. The live Zoho client needs a Developer Edition org.
+- The live Zoho client is tried on a Developer Edition org only. It writes as
+  the Zoho user who created the Self Client, not as each salesperson. Using
+  the company's own CRM needs a sandbox there first and the owner's sign-off.
+- New deals go in at the "Qualification" stage with no amount: the deal's
+  products and prices stay in the app.
 - The same note is never written twice, but a second note about the same
   company creates a second account (contacts are matched by email).
 - A crash in the instant between the CRM saving a record and the app
@@ -201,9 +230,9 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 1. Independent validation that recomputes every total from
    [`docs/PRICING_SPEC.md`](docs/PRICING_SPEC.md) without sharing code with the engine.
 2. The red approval path: a discounted quote needs the owner, never the requester.
-3. Live Zoho CRM client against a Developer Edition org, with a check that
-   refuses any other org.
-4. Audit log export.
+3. Audit log export.
+4. Toward the company's CRM: a Zoho sandbox in the company org, a real login
+   instead of the "acting as" picker, and consent for sending note text to the AI.
 
 ## How AI was used
 
