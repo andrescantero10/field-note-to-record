@@ -148,6 +148,14 @@ def test_only_listed_modules_may_use_the_crm_adapter(path):
     assert not uses_crm or relative in CRM_USERS, f"{relative} imports the CRM adapter"
 
 
+def test_the_quote_step_cannot_reach_the_model_or_the_crm():
+    # Every figure in a quote comes from the pricing engine. The quote module
+    # has no way to ask the model, read its extraction, or write to the CRM.
+    used = imported_own_modules((SRC / "quotes.py").read_text(encoding="utf-8"))
+    assert "pricing" in used
+    assert used.isdisjoint({"llm", "extraction", "crm", "writer", "api"})
+
+
 def test_the_crm_adapter_stands_alone():
     # It uses none of the project's other modules: no policy, no model, no
     # prices, no candidates. And until the live client is built, no network.

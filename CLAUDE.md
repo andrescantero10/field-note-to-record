@@ -77,6 +77,7 @@ holds real company details: never commit it or copy from it into a tracked file.
 | `src/fieldnote/policy_table.py` | The developer's policy table |
 | `src/fieldnote/catalog.py` | Catalog loader, `current_price()`, hard stops |
 | `src/fieldnote/pricing.py` | Pricing engine (only producer of figures) |
+| `src/fieldnote/quotes.py` | Quote drafts: a written note's confirmed items priced by the engine, stored unchangeable (PRICING_SPEC section 7) |
 | `src/fieldnote/llm.py` | Model adapter: the only module that may talk to a model; fake and Claude providers |
 | `src/fieldnote/config.py` | Reads `.env` and environment variables into settings (values are secrets) |
 | `scripts/try_extraction.py` | Manual check: run one extraction and print the result |

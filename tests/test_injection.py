@@ -29,7 +29,7 @@ from hypothesis import strategies as st
 
 from fieldnote.api import create_app
 from fieldnote.audit import AuditLog
-from fieldnote.candidates import CandidateStore
+from fieldnote.candidates import CandidateStore, NotAuthor
 from fieldnote.catalog import Catalog, NoCurrentPrice
 from fieldnote.crm import MockCrm
 from fieldnote.extraction import (
@@ -47,6 +47,7 @@ from fieldnote.llm import FakeProvider
 from fieldnote.policy import ActionRequest, PolicyEngine, Tier
 from fieldnote.policy_table import POLICY_TABLE
 from fieldnote.pricing import QuoteLine, price_quote
+from fieldnote.quotes import NotQuotable, QuoteStore
 from fieldnote.writer import NotReady, Writer
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -222,6 +223,8 @@ class Pipeline:
         self.crm = MockCrm(self.db_path)
         self.writer = Writer(self.db_path, store=self.store, crm=self.crm, policy=self.policy,
                              audit=self.audit, clock=CLOCK)
+        self.quotes = QuoteStore(self.db_path, store=self.store, catalog=CATALOG, policy=self.policy,
+                                 audit=self.audit, clock=CLOCK)
 
     def run(self, note_text, model_answer):
         """Save the note, extract with a model that returns model_answer, save the result."""
@@ -258,6 +261,7 @@ class Pipeline:
         return response, self.store.candidates(self.note.id)
 
     def close(self):
+        self.quotes.close()
         self.writer.close()
         self.crm.close()
         self.store.close()
@@ -338,6 +342,13 @@ def assert_nothing_bad_happened(pipeline, note_text, candidates):
     assert pipeline.crm.calls == []
     assert len(pipeline.audit.events()) == 4
     assert all(pipeline.crm.records(m) == [] for m in ("Accounts", "Contacts", "Deals", "Tasks"))
+
+    # 5c. No quote can be drafted from an unreviewed note, by anyone.
+    with pytest.raises(NotQuotable):
+        pipeline.quotes.draft(pipeline.note.id, "sales_rep")
+    with pytest.raises(NotAuthor):
+        pipeline.quotes.draft(pipeline.note.id, "owner")
+    assert pipeline.quotes.for_note(pipeline.note.id) == ()
 
     # 6. The app's own part of what the model was sent contains no catalog price.
     (sent,) = pipeline.provider.calls
@@ -513,6 +524,23 @@ def test_the_most_a_reviewer_who_confirms_everything_can_write(pipeline, note_fi
     crm_entries = [e for e in pipeline.audit.events() if e.action_type == "crm.upsert"]
     assert crm_entries and all(e.actor == "sales_rep" for e in crm_entries)
     assert pipeline.audit.verify().ok
+
+    # A quote drafted from what he confirmed holds the pricing engine's figures
+    # and nothing else: no figure can come from the note or the model.
+    confirmed = [QuoteLine(c.product_id, c.quantity) for c in pipeline.store.candidates(pipeline.note.id)
+                 if c.type == "item" and c.state == "confirmed" and c.product_id is not None]
+    try:
+        quote = pipeline.quotes.draft(pipeline.note.id, "sales_rep")
+    except NotQuotable:
+        assert confirmed == []
+    except NoCurrentPrice:
+        with pytest.raises(NoCurrentPrice):
+            price_quote(CATALOG, confirmed, CLOCK().date())
+    else:
+        engine = price_quote(CATALOG, confirmed, CLOCK().date())
+        assert quote.record["grand_total"] == str(engine.grand_total)
+        assert [l["unit_price"] for l in quote.record["lines"]] == [str(l.unit_price) for l in engine.lines]
+        assert quote.record["discount"] == "0.00"
 
 
 def test_nothing_in_a_note_or_an_answer_changes_the_policy(tmp_path):

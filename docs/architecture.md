@@ -20,6 +20,7 @@ flowchart LR
     zoho[("Mock CRM<br/>(Zoho: not yet)")]
     policy{"Policy engine<br/>policy.py + policy_table.py"}
     audit[("Audit log<br/>audit.py")]
+    quotes["Quote draft<br/>quotes.py"]
     pricing["Pricing engine<br/>pricing.py + catalog.py"]
 
     phone -->|HTTP + X-Acting-As| api
@@ -32,13 +33,13 @@ flowchart LR
     policy --> audit
     store --> audit
     writer --> audit
-    pricing:::planned
-
-    classDef planned stroke-dasharray: 5 5
+    quotes --> pricing
+    quotes -.checks.-> policy
+    quotes --> audit
 ```
 
-Solid arrows are calls. Dotted arrows are policy checks. The pricing engine is
-built and tested but not yet connected to the flow (the quote step is next).
+Solid arrows are calls. Dotted arrows are policy checks. The quote step is
+built in code and tested; the page does not offer it yet.
 
 ## Who may talk to whom
 
@@ -52,6 +53,7 @@ file and fails the build if a module imports something it may not.
 | `writer.py` | Call the CRM adapter, after a policy check for each record | Write a note that is not fully reviewed |
 | `api.py` | Hand requests to the store, extraction and writer | Import the CRM adapter, or hold rules of its own |
 | `pricing.py` | Produce every figure, from `data/catalog.csv` only | Use anything the model returned |
+| `quotes.py` | Price a written note's confirmed items through `pricing.py` and store the result | Import the model adapter, the extraction step or the CRM adapter |
 | every other module | Use the standard library and the modules above | Import a model SDK, an HTTP library or the CRM adapter |
 
 There is no module that sends anything to a customer and no module that posts
@@ -133,6 +135,7 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | `note_locks` | Which notes are written and frozen | Triggers block removing a lock |
 | `crm_links` | Which CRM record each note produced | One row per note and record kind, so nothing is written twice |
 | `mock_crm_records` | The pretend CRM | One contact per email, enforced by a unique index |
+| `quotes` | Each drafted quote: the priced record (PRICING_SPEC section 7), its note, author, state | Triggers block changing the record, note or author, and block deletes |
 
 ## Where each hard rule is enforced
 
@@ -156,8 +159,8 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | Phone review: confirm, reject, edit, one-by-one rule | Built |
 | Write to CRM, once, after a policy check, then lock | Built, against a mock CRM |
 | Live Zoho client (Developer Edition org) | Not built; needs the test org |
-| Pricing engine with line tax and dollar discount | Built and tested, not yet connected |
-| Quote draft from a written deal | Not built (next) |
+| Pricing engine with line tax and dollar discount | Built and tested |
+| Quote draft from a written deal | Built in code and tested; no page button yet |
 | Independent validation of every total | Not built; must be written from `docs/PRICING_SPEC.md` in a separate session |
 | Red approval path for discounted quotes | Policy rule built; no route or screen yet |
 | Audit export | Not built; `verify()` exists |

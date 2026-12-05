@@ -40,8 +40,9 @@ flowchart LR
 |---|---|
 | Note capture, AI suggestions with source spans, phone review | Built |
 | Write to CRM once, with a policy check per record, then lock | Built, against a mock CRM |
-| Pricing engine (line tax, dollar discount, hard stop on a missing price) | Built and tested, not yet connected |
-| Live Zoho CRM client, quote draft, independent price check, discount approval screen | Not built yet ([what is next](#next-steps)) |
+| Pricing engine (line tax, dollar discount, hard stop on a missing price) | Built and tested |
+| Quote draft from a written note, priced by the engine, stored unchangeable | Built in code; no page yet |
+| Live Zoho CRM client, independent price check, discount approval screen | Not built yet ([what is next](#next-steps)) |
 
 ## Quick start
 
@@ -54,7 +55,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,014 tests, about 10 seconds
+pytest                      # 1,041 tests, about 10 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -127,7 +128,7 @@ phone page ──HTTP──▶ web API ──▶ extraction ──▶ model adap
                         └──▶ writer ───────────┘
                                └──▶ CRM adapter ──▶ mock CRM (Zoho later)
 
-pricing engine + catalog: built, connected in the quote step
+quotes ──▶ pricing engine + catalog   (every figure; no model involved)
 ```
 
 Each arrow is the only path allowed: one module may call the AI, one module may
@@ -145,6 +146,7 @@ where each rule is enforced are in [`docs/architecture.md`](docs/architecture.md
 | `src/fieldnote/policy.py`, `policy_table.py` | The color table and the engine that applies it |
 | `src/fieldnote/audit.py` | Append-only audit log with a hash chain |
 | `src/fieldnote/pricing.py`, `catalog.py` | Pricing engine and dated product catalog |
+| `src/fieldnote/quotes.py` | Quote drafts, stored as snapshots that cannot be changed |
 | `data/` | Invented catalog and sample notes |
 | `docs/` | Architecture, validation, pricing spec, scope changes, AI assistance log |
 
@@ -192,7 +194,7 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Next steps
 
-1. Quote draft from a written deal, priced by the pricing engine.
+1. A page button for the quote draft (the code and tests exist).
 2. Independent validation that recomputes every total from
    [`docs/PRICING_SPEC.md`](docs/PRICING_SPEC.md) without sharing code with the engine.
 3. The red approval path: a discounted quote needs the owner, never the requester.

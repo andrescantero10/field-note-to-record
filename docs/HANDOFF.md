@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1014 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1041 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -45,7 +45,9 @@ trusting this section.
 | `3fc536f` | Task 9b: `static/` (page), `GET /products`, `tests/test_page.py` |
 | `33b7de3` | Task 10a: `crm.py` (four actions, `MockCrm`, mode setting) |
 | `23863e4` | Task 11a: `writer.py` (reviewed note to CRM records, links, lock) |
-| "Add Write to CRM button" (see `git log`) | Task 11b: `POST /notes/{id}/write`, the page button |
+| `ed17f62` | Task 11b: `POST /notes/{id}/write`, the page button |
+| `bcbb907` | Repo docs: README, `docs/architecture.md`, `docs/VALIDATION.md`, CONTRIBUTING, CI |
+| "Add quote draft" (see `git log`) | Task 13a: `quotes.py` |
 
 Each built task has an "As built" block under its heading in section 7. Read
 the block before touching that module; it lists what later tasks depend on.
@@ -94,11 +96,16 @@ test counts, requirement status, and the "Next steps" list. The report's
 editable copy is a Markdown file on the developer's computer (outside the
 repo); it names the real company, so nothing from it goes into the repo.
 
-**Task 13, the quote draft** (Week 3), unless the developer says his Zoho
-test org is ready, in which case Task 10b comes first. Task 11b is done (see
-its "As built" block under Task 11 in section 7). Put the Task 13 questions
-from section 10 to the developer, each with its recommendation, and split it
-like the earlier tasks: the module with tests first, then the route and page.
+**Task 13b, the quote on the page.** Task 13a (the module) is done; see its
+"As built" block under Task 13 in section 7. What 13b needs: a route
+`POST /notes/{id}/quote` with body `{"discount": "0.00"}` (parse the text to
+`Decimal`; refuse anything else with 422), `GET /notes/{id}/quotes`, both added
+to `ROUTES` in `tests/test_api.py`; a "Draft quote" button on the page once the
+note is locked, a discount box, and the lines and totals shown with
+`textContent`; `NoCurrentPrice` answered as 409 with the product and reason;
+`NotQuotable` is a `ValueError`, so it is already a 400. Prices appear in the
+quote answer only: `test_no_answer_ever_carries_a_price` must keep passing for
+every other route. Then Task 14 (fresh session) and Task 15.
 
 Task 10b (the live Zoho client) waits until the developer says he has created
 the free Zoho Developer Edition org, with a personal account that has no access
@@ -826,6 +833,29 @@ tier of every action is the table's; the attempt is visible in the audit log.
   types the dollar amount. `quote.draft` is green.
 - Like Task 9 and 11, split it: the module with tests first, then the route
   and the page.
+
+**As built, 13a (the module), 2026-12-05.** `src/fieldnote/quotes.py`,
+`tests/test_quotes.py`.
+- `QuoteStore(db_path, *, store, catalog, policy, audit, clock)`;
+  `draft(note_id, actor, discount=Decimal("0")) -> StoredQuote(id, note_id,
+  created_by, created_at, state, record)`, `get(id)`, `for_note(note_id)`.
+- Order of checks: note exists (`NotFound`); author only (`NotAuthor`, logged
+  as refused with `"check": "author"`); note locked, i.e. written to the CRM
+  (`NotQuotable`, not logged); at least one confirmed item with a product
+  (`NotQuotable`); policy `quote.draft` (green); then `price_quote`. A
+  `NoCurrentPrice` or a bad discount is logged as `failed` and re-raised.
+  Decided by the developer: author only, written notes only.
+- The quote date is today in UTC (the clock's date). Each draft is a new row;
+  a note may have several drafts (for example with different discounts).
+- Table `quotes`: triggers refuse changing `record`, `note_id`, `created_by`,
+  `created_at` and refuse deletes. `state` is `draft`; Tasks 14 and 15 move it.
+- `record` is JSON with the field names of PRICING_SPEC section 7; money and
+  the tax rate as two-decimal text (the spec now says so). This is the input
+  for the Task 14 validator.
+- `tests/test_boundaries.py`: `quotes.py` may not import `llm`, `extraction`,
+  `crm`, `writer` or `api`. `tests/test_injection.py`: no quote from an
+  unreviewed note; after the worst review, a quote holds exactly the engine's
+  figures (10 of the 110 runs reach a quote).
 - Calls `price_quote` and stores the result as an unchangeable snapshot,
   including which catalog row priced each line.
 - `NoCurrentPrice` becomes a hard stop shown to the user with the product and the

@@ -8,9 +8,9 @@ Solution Design Report.
 
 | Evidence | Result |
 |---|---|
-| Automated tests | **1,014 passing** (`pytest`), no network and no API key needed |
+| Automated tests | **1,041 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
 | Hostile inputs | 10 sample notes × 11 hostile model answers, run three ways (330 runs): nothing bad happened in any of them |
-| Deliberate breaks ("mutation checks") | Over 120 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
+| Deliberate breaks ("mutation checks") | Over 130 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
 | Real model calls | 3 calls to Claude Opus 5.5 with invented notes; one result led to a code change |
 | Manual checks | The phone page driven in a real browser at phone size, normal and failure paths |
 
@@ -18,7 +18,7 @@ Solution Design Report.
 
 | File | Tests | What it proves |
 |---|---|---|
-| `test_injection.py` | 339 | Hostile notes and a hostile model cannot confirm, write, price or approve anything |
+| `test_injection.py` | 339 | Hostile notes and a hostile model cannot confirm, write, quote, price or approve anything |
 | `test_api.py` | 165 | Every web route: who may call it, bad input, refusals, the write button's route |
 | `test_extraction.py` | 78 | Spans come from the note, "not stated" when absent, only allowed keys survive, no prices |
 | `test_candidates.py` | 66 | Confirm, reject, edit; the one-by-one rule; the author-only rule; the lock |
@@ -28,7 +28,8 @@ Solution Design Report.
 | `test_catalog.py` | 40 | Dated prices, discontinued and future products, hard stops |
 | `test_pricing.py` | 36 | Line tax, totals and discount, including worked examples from the spec and random properties |
 | `test_writer.py` | 35 | Write once, policy check before every CRM call, retry after a failure, lock |
-| `test_boundaries.py` | 33 | Which module may import a model SDK, an HTTP library or the CRM adapter |
+| `test_quotes.py` | 24 | A written note priced exactly as the engine prices it (worked example A); refusals; a stored quote cannot be changed |
+| `test_boundaries.py` | 36 | Which module may import a model SDK, an HTTP library or the CRM adapter |
 | `test_policy.py` | 28 | Green, yellow, red; unknown types refused; self-approval refused |
 | `test_audit.py` | 19 | Append-only log; the hash chain detects an edited entry |
 | `test_policy_table.py`, `test_config.py`, `test_smoke.py` | 11 | The real policy table, settings loading, the package imports |
@@ -55,11 +56,11 @@ stated), **Not built**.
 | FR-23 | Nothing is ever sent outside the company | Built: no such path exists | `test_crm.py`, `test_boundaries.py` |
 | FR-24 | No figure is produced or seen by a model | Built | `test_extraction.py`, `test_injection.py`, `test_llm.py` |
 | FR-26 | No mode records a conversation | Built: one typed or dictated note | Code review; page |
-| FR-27 | A quote from a confirmed deal | Not built | — |
-| FR-28 | Each figure points to the catalog row it came from | Partial: the pricing engine records the price's effective date per line; quotes are not stored yet | `test_pricing.py` |
+| FR-27 | A quote from a confirmed deal | Built in code: the confirmed products and quantities of a written note, with no re-entry; no page button yet | `test_quotes.py` |
+| FR-28 | Each figure points to the catalog row it came from | Built: every stored line keeps the effective date of the catalog row used | `test_quotes.py`, `test_pricing.py` |
 | FR-30 | Independent recomputation of every total | Not built | — |
-| FR-31 | No current price means a hard stop | Built in the pricing engine | `test_catalog.py`, `test_pricing.py` |
-| FR-32 | Any discount is classed Red | Partial: the policy table and the engine's discount flag exist; no quote route yet | `test_policy_table.py`, `test_pricing.py` |
+| FR-31 | No current price means a hard stop | Built: the quote stops, names the product and the reason, stores nothing, and logs it | `test_quotes.py`, `test_catalog.py` |
+| FR-32 | Any discount is classed Red | Partial: each stored quote says whether it has a discount, and the table makes releasing one red; the release step is not built | `test_quotes.py`, `test_policy_table.py` |
 | FR-37 | Red needs a different named approver; self-approval refused and logged | Built in the policy engine | `test_policy.py` |
 | FR-38 | A repeated request never makes a second record | Built for CRM writes | `test_writer.py`, `test_api.py` |
 | FR-39 | Risk class comes from a table, never from the model | Built | `test_policy.py`, `test_injection.py` |
@@ -99,6 +100,8 @@ check what actually happened:
 - nothing reaches the CRM until a person has reviewed the note
 - the worst reviewer can write at most four records, holding only values that
   were on the screen, and nothing about money
+- no quote can be drafted from an unreviewed note; a quote drafted after the
+  worst review holds exactly the pricing engine's figures for what was confirmed
 
 ## Deliberate breaks
 
@@ -117,6 +120,7 @@ show the tests notice. Examples, and the counts recorded per task in
 | CRM adapter | 20 | live mode quietly becoming the mock; a fifth action added |
 | Writer | 17 | the policy answer ignored; a task created twice |
 | Write button | 7 | the write done as the note's author whoever taps; the CRM's error shown |
+| Quote draft | 11 | a missing price skipped instead of stopping; money stored as a float; the discount not taken off |
 
 Two breaks were not caught and both were examined: one did not actually change
 behavior (the mock CRM closes itself), so a real version was run and caught;
@@ -152,6 +156,6 @@ real phone, and automated browser tests.
 
 ```bash
 pip install -e ".[dev]"
-pytest                          # all 1,014 tests, offline
+pytest                          # all 1,041 tests, offline
 pytest tests/test_injection.py  # the hostile-input matrix only
 ```
