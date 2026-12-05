@@ -722,3 +722,54 @@ Tool: Claude Code (Anthropic).
 **Changed or rejected by developer**
 - _Add anything you change before committing._
 
+---
+
+## Course Check Point 3 on Canvas (2026-11-29)
+
+**Done by AI, at the developer's request**
+- Opened the CEN 4010 "Final Project - CHECK POINT 3" check-in and filled in
+  all seven answers, the same way as Check Point 2.
+- The first draft said no code had been added since Check Point 2, which was
+  true at the time. The developer chose to build a short piece first (Task 11b,
+  the "Write to CRM" button), and the progress paragraph was rewritten to
+  describe it.
+- Showed every answer to the developer, then submitted after his explicit OK.
+  The Assignment 2 Solution Design Report was uploaded again as the draft
+  report.
+
+**Decided by developer**
+- Build Task 11b before the check-in, keeping it short.
+- Submit the answers as drafted, with the same lifecycle choices and report as
+  Check Point 2.
+
+**Changed or rejected by developer**
+- _Add anything you change before committing._
+
+---
+
+## Final Project requirements and repository docs (2026-12-05)
+
+**Done by AI, at the developer's request**
+- Read the Final Project instructions (linked from Canvas) and the course
+  grading criteria with the developer, and compared them with the repo.
+- Rewrote `README.md`: purpose, a diagram near the top, status, quick start,
+  a five-minute demo path (normal and exception paths), configuration, tests,
+  architecture summary, sample data, grouped known limitations, next steps.
+- Wrote `docs/architecture.md` (component, sequence and state diagrams; who
+  may talk to whom; the policy table; data; where each rule is enforced;
+  planned versus built) and `docs/VALIDATION.md` (test suites, requirements
+  traced to tests using the design report's FR/NFR IDs, hostile inputs,
+  deliberate breaks, real model calls, manual checks).
+- Added `CONTRIBUTING.md` and a GitHub Actions workflow that runs the tests on
+  Python 3.11 and 3.13. The code was checked against Python 3.11 syntax first,
+  since no 3.11 was installed locally.
+- Fixed statements in the old README that were no longer true (the injection
+  tests now cover the CRM write; the model was tried on three notes, not one).
+
+**Decided by developer**
+- Submit the assignment and keep finishing the project: docs first, then the
+  quote draft, then the report.
+
+**Changed or rejected by developer**
+- _Add anything you change before committing._
+

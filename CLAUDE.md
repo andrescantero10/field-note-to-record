@@ -94,6 +94,9 @@ holds real company details: never commit it or copy from it into a tracked file.
 | `docs/PRICING_SPEC.md` | Pricing rules: line tax, totals, dollar discount, hard stops |
 | `data/catalog.csv` | Synthetic catalog: one row per dated price entry, with tax rate |
 | `docs/HANDOFF.md` | State, working style, conventions, designs for remaining tasks |
+| `docs/architecture.md` | Diagrams, who may talk to whom, policy table, data, where each rule is enforced |
+| `docs/VALIDATION.md` | Test suites, requirement traceability (FR/NFR), hostile inputs, deliberate breaks |
+| `CONTRIBUTING.md`, `.github/workflows/tests.yml` | How to contribute; tests run on GitHub on every push (Python 3.11 and 3.13) |
 | `docs/` | AI assistance log, scope changes |
 | `private/` | Local-only notes on the real CRM (gitignored) |
 

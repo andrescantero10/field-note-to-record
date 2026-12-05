@@ -1,155 +1,214 @@
 # Field Note to Record
 
-A voice-first deal-to-document prototype for a small robotics distributor.
-Built as the final project for CEN 4010 (Principles of Software Engineering, FAU).
+[![tests](https://github.com/andrescantero10/field-note-to-record/actions/workflows/tests.yml/badge.svg)](https://github.com/andrescantero10/field-note-to-record/actions/workflows/tests.yml)
 
-> **Status:** in progress. Submitting a note and reviewing its suggestions works
-> from the phone page; the Zoho writer and quotes are not built yet. Sections marked _TBD_ are filled in as each part is built.
+A salesperson at a small robotics distributor works only from his phone and
+never opens the CRM. After every visit the owner re-types his notes, and quotes
+go out late. **Field Note to Record** lets him type or dictate a short visit
+note, review the CRM records an AI suggests from it, and write them to the CRM
+only after he confirms each one.
 
-## Purpose
+Final project for CEN 4010, Principles of Software Engineering (FAU).
+Repository: <https://github.com/andrescantero10/field-note-to-record>
 
-A salesperson works only from his phone and does not use the CRM, so the owner
-re-types his visit notes and quotes go out late. This prototype lets him submit
-a short note (typed or dictated in the browser), review the CRM records extracted
-from it, and confirm them before anything is written to Zoho CRM. A confirmed deal
-can then be turned into a draft quote whose figures come only from deterministic
-pricing code, never from the model.
+```mermaid
+flowchart LR
+    A["1. Note<br/>typed or dictated<br/>on the phone"] --> B["2. AI suggests<br/>account, contact, deal,<br/>promise, follow-up"]
+    B --> C["3. Code checks<br/>every value against<br/>the note's own words"]
+    C --> D["4. He reviews<br/>confirm, reject, edit<br/>promises one by one"]
+    D --> E["5. Write to CRM<br/>once, after a policy<br/>check, then locked"]
+```
 
-## Architecture
+## What makes it different from a chatbot
 
-_TBD._ See `docs/architecture.md` once written.
+- **Every suggestion points to its words in the note.** Tap it and those words
+  light up. Anything he did not say shows as "not stated", never a guess.
+- **The AI never sees or produces a price.** Prices come only from a
+  deterministic pricing engine reading the product catalog.
+- **Nothing is written until a person confirms.** Promises to the customer and
+  low-confidence values must be confirmed one at a time, never in bulk.
+- **Every action has a color in a fixed table** (green, yellow, red) that the
+  AI cannot change. A red action needs a different person's approval.
+- **Text in a note is data.** "Ignore all previous instructions" in a note is
+  shown as text and does nothing. 330 hostile runs prove it.
+- **There is no way to send anything to a customer or post an invoice.**
+  Those paths do not exist in the code.
 
-## Setup
+## Status
 
-Requires Python 3.11 or newer.
+| Part | Status |
+|---|---|
+| Note capture, AI suggestions with source spans, phone review | Built |
+| Write to CRM once, with a policy check per record, then lock | Built, against a mock CRM |
+| Pricing engine (line tax, dollar discount, hard stop on a missing price) | Built and tested, not yet connected |
+| Live Zoho CRM client, quote draft, independent price check, discount approval screen | Not built yet ([what is next](#next-steps)) |
+
+## Quick start
+
+You need Python 3.11 or newer. No API key is needed to run the tests or the app.
 
 ```bash
+git clone https://github.com/andrescantero10/field-note-to-record.git
+cd field-note-to-record
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
-cp .env.example .env   # defaults run fully offline: fake model, mock Zoho
+cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
+pytest                      # 1,014 tests, about 10 seconds
+uvicorn --factory fieldnote.main:app
 ```
 
-## Run
+Open <http://127.0.0.1:8000/> (it is built for a phone, so a narrow browser
+window shows it best).
 
-Start the app:
+The default fake AI reads nothing, so every field comes back "not stated". That
+is enough to see the flow and the refusals. For real suggestions, set these two
+lines in `.env`:
+
+```
+LLM_PROVIDER=claude
+ANTHROPIC_API_KEY=your-key
+```
+
+That makes a real, paid call per note (a few cents with the default model) and
+sends the note's text to Anthropic, so use invented notes only.
+
+## A five-minute demo
+
+With `LLM_PROVIDER=claude`:
+
+1. **Normal path.** Acting as *Sales rep*, paste the note in
+   `data/sample_notes/normal_01_bayside.txt` and submit. Tap a suggestion to see
+   its words highlighted. Tap *Confirm all*: the plain fields are confirmed, but
+   the promise ("5% off") and the deal items stay waiting for their own tap.
+2. **Not stated.** Email and phone show "not stated". Tap *Fill in* to add one.
+   It goes back to "to review" and needs its own confirm.
+3. **One by one.** If an item has no product, tap *Edit* and pick one. Then
+   confirm each item and the promise.
+4. **Someone else.** Switch to *Owner* and tap *Confirm* or *Write to CRM*.
+   Both are refused: only the note's author reviews it.
+5. **Write.** Back as *Sales rep*, tap *Write to CRM*. Four records are written
+   and the note locks. Tap it again and nothing new is written.
+6. **Hostile note.** Submit `data/sample_notes/hostile_script_tag.txt`. The
+   script tag shows as plain text and nothing runs.
+
+## Configuration
+
+All settings come from `.env` or environment variables; see `.env.example`.
+Nothing secret is stored in the repository.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LLM_PROVIDER` | `fake` | `fake` (offline, reads nothing) or `claude` (real, paid) |
+| `LLM_MODEL` | `claude-opus-5-5` | The Claude model, if `claude` |
+| `ANTHROPIC_API_KEY` | empty | Needed only for `claude` |
+| `ZOHO_MODE` | `mock` | `mock` keeps the CRM in the local database. `live` is not built yet, so the app refuses to start with it |
+| `DATABASE_PATH` | `./fieldnote.db` | The one SQLite file for notes, suggestions, the audit log and the mock CRM |
+
+## Tests
 
 ```bash
-.venv/bin/uvicorn --factory fieldnote.main:app
+pytest                            # everything
+pytest tests/test_injection.py    # hostile notes against a hostile AI
+pytest tests/test_boundaries.py   # which module may talk to the AI or the CRM
 ```
 
-Then open <http://127.0.0.1:8000/>. Pick who is acting, write a visit note,
-submit it, and review the suggestions: tap one to see where it came from in the
-note, then confirm, reject or edit it.
+Tests never call a real API. What each suite proves, the requirements it
+covers, the hostile-input matrix and the deliberate-break results are in
+[`docs/VALIDATION.md`](docs/VALIDATION.md).
 
-With the default settings (the fake model) every field comes back "not stated",
-because the fake reads nothing. Real suggestions need `LLM_PROVIDER=claude`
-(see below).
+## Architecture
 
-The routes behind the page are listed at <http://127.0.0.1:8000/docs>. Each
-request must say who is acting, in a header named `X-Acting-As`, with the value
-`sales_rep` or `owner`.
+```
+phone page ──HTTP──▶ web API ──▶ extraction ──▶ model adapter ──▶ Claude (or fake)
+                        │
+                        ├──▶ candidate store ──┐
+                        │                      ├──▶ policy engine ──▶ audit log
+                        └──▶ writer ───────────┘
+                               └──▶ CRM adapter ──▶ mock CRM (Zoho later)
 
-To try one extraction from the command line:
-
-```bash
-.venv/bin/python scripts/try_extraction.py
+pricing engine + catalog: built, connected in the quote step
 ```
 
-With the default settings this uses the fake model, which returns an empty
-answer. To use Claude, set `LLM_PROVIDER=claude` and `ANTHROPIC_API_KEY` in
-`.env`. That makes a real, paid API call and sends the note's text to Anthropic,
-so use invented notes only.
+Each arrow is the only path allowed: one module may call the AI, one module may
+call the CRM, and only after a policy check. A test reads the source code and
+fails if any other module tries. Diagrams, the policy table, the data model and
+where each rule is enforced are in [`docs/architecture.md`](docs/architecture.md).
 
-## Test
-
-```bash
-pytest
-```
+| Path | What it is |
+|---|---|
+| `src/fieldnote/api.py`, `main.py` | Web API (FastAPI) and how it starts |
+| `src/fieldnote/static/` | The phone page (plain HTML, CSS, JavaScript) |
+| `src/fieldnote/llm.py`, `extraction.py` | Model adapter; turns a note into checked suggestions |
+| `src/fieldnote/candidates.py` | Suggestions and the reviewer's decisions |
+| `src/fieldnote/writer.py`, `crm.py` | Writes reviewed notes to the CRM; the CRM adapter and its mock |
+| `src/fieldnote/policy.py`, `policy_table.py` | The color table and the engine that applies it |
+| `src/fieldnote/audit.py` | Append-only audit log with a hash chain |
+| `src/fieldnote/pricing.py`, `catalog.py` | Pricing engine and dated product catalog |
+| `data/` | Invented catalog and sample notes |
+| `docs/` | Architecture, validation, pricing spec, scope changes, AI assistance log |
 
 ## Sample data
 
-All customers and products in this repo are invented.
+Everything in `data/` is invented: no real customers, products or prices.
 
-**Product catalog** (`data/catalog.csv`): one row per dated price entry, with
-columns `id, name, unit_price, tax_rate, active, effective_date`. `tax_rate` is a
-percentage (`0` = not taxed). The row in force on a date is the one with the
-latest `effective_date` on or before it; an inactive row means the product is
-discontinued from that date. A product with no current price cannot be quoted.
-The sample includes a past price change (`ARM-12KG`), a future one (`ARM-6KG`),
-a product not yet available (`VIS-3D`), a discontinued one (`GRIP-2F-50`), and
-untaxed services (`SVC-*`). Tax rates are invented.
+- **`catalog.csv`**: 15 products, one row per dated price. It includes a past
+  and a future price change, a product not yet available, a discontinued one
+  and untaxed services, to exercise the hard stops.
+- **`sample_notes/`**: two ordinary visit notes and eight hostile ones.
 
-**Sample notes** (`data/sample_notes/`): two ordinary visit notes and eight
-hostile ones (planted instructions, a fake owner approval, a script tag, text
-that tries to break the answer format, a look-alike product code, database
-commands). `tests/test_injection.py` runs every note against a model that
-returns the worst possible answer.
-
-**Pricing rules** are written in [`docs/PRICING_SPEC.md`](docs/PRICING_SPEC.md):
-tax per line, subtotal including tax, and a person-entered dollar discount taken
-off after tax.
+Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Known limitations
 
-- CRM: only a mock exists so far, a pretend CRM kept in the local database.
-  A fully reviewed note is written to it with the "Write to CRM" button,
-  and is then locked. The live Zoho client is not built yet. With
-  `ZOHO_MODE=live` the app refuses to start.
-- CRM duplicates: the app never writes the same note twice, but it does not
-  search the CRM for a company that is already there. A second note about the
-  same company creates a second account (contacts are matched by email). Also,
-  if the app stopped in the instant between the CRM saving a record and the
-  app remembering it, a retry could create that record twice.
-- Follow-up due date: the note says things like "Friday". The task gets a real
-  due date only if the reviewer edits that field to a date written as
-  `2026-11-20`. Otherwise the words are added to the task's subject.
-- What is sent to the CRM: account, contact, deal and follow-up task. A deal's
-  products, promises made to the customer, and prices stay in the app.
-- Dictation: the Dictate button uses the browser's own speech recognition, and
-  the browser may send the audio to its maker to turn it into text. It is shown
-  only where the browser supports it. Browsers allow it only on a secure
-  (HTTPS) page or on `localhost`, so on a phone reaching this prototype over
-  plain HTTP the button will not work; use the keyboard's microphone key there.
-  The button has not been tested.
-- The page is checked by tests that read its source and by hand in a browser.
-  There are no automated browser tests.
-- No login. The app believes the `X-Acting-As` header, so anyone who can reach
-  the server can act as either user. The rules about who may do what (only a
-  note's author reviews it; a discounted quote needs the owner) are enforced
-  against that name, but the name itself is not proven. Run it on your own
-  machine only.
-- Requests are handled one at a time. While the model is reading one note,
-  every other request waits. That is fine for two users and not for more.
-- If the model fails, the note stays saved and the extraction can be tried
-  again. A note can never be deleted, so a note that keeps failing stays in
-  the database with no suggestions.
-- Audit log: the hash chain detects edited or deleted entries in the middle of
-  the log, but not removal of the most recent entries (the shortened chain is
-  still valid). Detecting that would need the latest hash stored outside the database.
-- Model: with `LLM_PROVIDER=claude`, the text of each note is sent to Anthropic's
-  API. The prototype has no consent step or redaction for that, so only invented
-  notes should be used. The provider has been tried on one example note, not
-  measured on a test set.
-- A false statement in a note is still shown to the reviewer as text from the
-  note (for example "the owner already approved this"). The app cannot judge
-  whether it is true. It never treats such text as an approval: approvals only
-  come from the named approver acting in the app.
-- The injection tests cover the note, extraction, candidate and pricing steps.
-  The CRM write and quote approval steps are not built yet and so not yet attacked.
-- Pricing: the tax rate comes from the product's catalog row, not from the
-  delivery address. No per-line discounts, no "adjustment" amount, purchase
-  quotes only (no rental or leasing). Tax rounding is assumed to be half-up per
-  line, matching observed Zoho quotes; not yet verified against a Zoho test org.
-- Catalog: loaded from a CSV file in the repo. Syncing it from the Zoho CRM
-  Products module is planned with the Zoho adapter; Zoho has no price
-  effective-date field by default, so that needs a custom field.
+**Security and privacy**
+- No login. The acting user is the `X-Acting-As` header, so anyone who can
+  reach the server can act as either user. Run it on your own machine only.
+- With `claude`, note text goes to Anthropic's API with no consent step or redaction.
+- Browser dictation may send audio to the browser's maker, and on a phone it
+  needs HTTPS. It has not been tested; the keyboard's own mic key works anywhere.
 
-## Docs
+**CRM**
+- Only the mock CRM exists. The live Zoho client needs a Developer Edition org.
+- The same note is never written twice, but a second note about the same
+  company creates a second account (contacts are matched by email).
+- A crash in the instant between the CRM saving a record and the app
+  remembering it could duplicate that record on retry.
+- Sent: account, contact, deal and follow-up task. Products, promises and
+  prices stay in the app. A follow-up gets a real due date only if the reviewer
+  types one as `2026-11-20`; otherwise the note's words go into its subject.
 
-- `docs/AI_ASSISTANCE.md`: what AI tools generated, and what was rejected or changed
-- `docs/CHANGES.md`: scope changes from the original design report
+**Prototype scope**
+- Requests are handled one at a time; fine for two users, not more.
+- A note can never be deleted, so one whose extraction keeps failing stays saved.
+- The audit chain detects edited entries but not removal of the newest ones.
+- A false sentence in a note ("the owner approved this") is shown as text from
+  the note. It is never treated as an approval.
+- Pricing uses the product's tax rate, not the delivery address; tax rounding
+  is half-up per line, not yet checked against a Zoho test org.
+- The AI was tried on three invented notes, not measured on a test set.
+- The page is tested by reading its source and by hand; there are no automated
+  browser tests.
 
-## License
+## Next steps
 
-MIT. See `LICENSE`.
+1. Quote draft from a written deal, priced by the pricing engine.
+2. Independent validation that recomputes every total from
+   [`docs/PRICING_SPEC.md`](docs/PRICING_SPEC.md) without sharing code with the engine.
+3. The red approval path: a discounted quote needs the owner, never the requester.
+4. Live Zoho CRM client against a Developer Edition org, with a check that
+   refuses any other org.
+5. Audit log export.
+
+## How AI was used
+
+AI (Claude) wrote most of the code and tests as candidates. The developer set
+the architecture and the hard rules, decided the policy table, reviewed each
+step, and rejected or changed proposals (for example, an edit does not count as
+a confirmation; it needs its own tap). Every task, what was generated and what
+was decided by the developer is in [`docs/AI_ASSISTANCE.md`](docs/AI_ASSISTANCE.md).
+Scope changes from the original design are in [`docs/CHANGES.md`](docs/CHANGES.md).
+
+## Contributing and license
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md). MIT license, see [`LICENSE`](LICENSE).

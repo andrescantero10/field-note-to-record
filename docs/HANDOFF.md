@@ -82,6 +82,18 @@ and make a paid call.
 
 ### Start here next
 
+**Final submission (due 2026-12-06).** The developer read the course's Final
+Project instructions and grading criteria with the AI on 2026-12-05: grading is
+mostly the updated Solution Design Report (PDF, the A2 report's sections plus
+implementation process, validation evidence and how the system works) and the
+GitHub repo. The repo docs were written that day: `README.md` (rewritten),
+`docs/architecture.md`, `docs/VALIDATION.md` (requirement traceability to the
+report's FR/NFR IDs), `CONTRIBUTING.md`, and a GitHub Actions test run. **Keep
+`docs/VALIDATION.md` and the README status table current with every task**:
+test counts, requirement status, and the "Next steps" list. The report's
+editable copy is a Markdown file on the developer's computer (outside the
+repo); it names the real company, so nothing from it goes into the repo.
+
 **Task 13, the quote draft** (Week 3), unless the developer says his Zoho
 test org is ready, in which case Task 10b comes first. Task 11b is done (see
 its "As built" block under Task 11 in section 7). Put the Task 13 questions
