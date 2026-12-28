@@ -1,5 +1,5 @@
-"""Quote drafts: a written deal, priced by the pricing engine, stored as a
-snapshot that cannot be changed.
+"""Quotes: a written deal, priced by the pricing engine, stored as a snapshot
+that cannot be changed, checked, and then released or declined.
 
 A quote is drafted from one note, using the products and quantities the
 reviewer confirmed. Rules enforced here:
@@ -21,6 +21,17 @@ reviewer confirmed. Rules enforced here:
   with the confirmed note, which the checker cannot see. No problems: the state
   becomes "validated". Any problem: "failed", and it stays failed. The database
   itself refuses to mark a quote validated without a clean check on record.
+- Only a validated quote can be released. Without a discount, the person who
+  drafted it releases it (quote.release, yellow). With a discount, that person
+  asks, and the approver named in the policy table approves
+  (quote.release_discounted, red) or declines with a reason
+  (quote.decline_discounted, red). Nobody decides on their own request.
+- "Released" is only a status. Nothing is sent to anyone.
+
+    draft -> validated -> released                          (no discount)
+                       -> awaiting_approval -> released     (discount)
+                                            -> declined
+          -> failed
 
 The stored record uses exactly the field names in section 7 of
 docs/PRICING_SPEC.md, so the independent validation step can read it without
@@ -50,6 +61,23 @@ from fieldnote.validation import check_quote
 
 ACTION = "quote.draft"
 VALIDATE = "quote.validate"
+RELEASE = "quote.release"
+REQUEST_APPROVAL = "quote.request_approval"
+RELEASE_DISCOUNTED = "quote.release_discounted"
+DECLINE_DISCOUNTED = "quote.decline_discounted"
+
+MAX_REASON = 500  # characters
+NOT_DRAFTER = "only the person who drafted the quote may ask for its approval"
+
+# Why a quote in this state cannot take the step someone tried.
+_BLOCKED = {
+    "draft": "the quote has not been checked",
+    "failed": "the quote failed its check",
+    "validated": "nobody has asked for approval of this quote",
+    "awaiting_approval": "the quote is waiting for approval",
+    "released": "the quote is already released",
+    "declined": "the quote was declined",
+}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS quotes (
@@ -66,6 +94,11 @@ BEGIN SELECT RAISE(ABORT, 'a stored quote cannot be changed'); END;
 CREATE TRIGGER IF NOT EXISTS quotes_no_delete BEFORE DELETE ON quotes
 BEGIN SELECT RAISE(ABORT, 'a stored quote cannot be changed'); END;
 
+-- "INSERT OR REPLACE" swaps a whole row without firing the triggers above.
+CREATE TRIGGER IF NOT EXISTS quotes_no_replace BEFORE INSERT ON quotes
+WHEN EXISTS (SELECT 1 FROM quotes WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'a stored quote cannot be changed'); END;
+
 -- The result of checking a quote: one row per quote, never changed.
 CREATE TABLE IF NOT EXISTS quote_checks (
     quote_id   INTEGER PRIMARY KEY REFERENCES quotes(id),
@@ -78,22 +111,76 @@ BEGIN SELECT RAISE(ABORT, 'a check cannot be changed'); END;
 CREATE TRIGGER IF NOT EXISTS quote_checks_no_delete BEFORE DELETE ON quote_checks
 BEGIN SELECT RAISE(ABORT, 'a check cannot be changed'); END;
 
--- A quote starts as a draft, and its state can only follow its check.
+CREATE TRIGGER IF NOT EXISTS quote_checks_no_replace BEFORE INSERT ON quote_checks
+WHEN EXISTS (SELECT 1 FROM quote_checks WHERE quote_id = NEW.quote_id)
+BEGIN SELECT RAISE(ABORT, 'a check cannot be changed'); END;
+
+-- Who asked, released or declined, and when. Each happens once per quote.
+CREATE TABLE IF NOT EXISTS quote_steps (
+    quote_id INTEGER NOT NULL REFERENCES quotes(id),
+    step     TEXT NOT NULL CHECK (step IN ('requested', 'released', 'declined')),
+    actor    TEXT NOT NULL,
+    at       TEXT NOT NULL,
+    reason   TEXT,          -- why it was declined
+    PRIMARY KEY (quote_id, step),
+    CHECK ((step = 'declined') = (reason IS NOT NULL))
+);
+CREATE TRIGGER IF NOT EXISTS quote_steps_no_update BEFORE UPDATE ON quote_steps
+BEGIN SELECT RAISE(ABORT, 'a step cannot be changed'); END;
+CREATE TRIGGER IF NOT EXISTS quote_steps_no_delete BEFORE DELETE ON quote_steps
+BEGIN SELECT RAISE(ABORT, 'a step cannot be changed'); END;
+CREATE TRIGGER IF NOT EXISTS quote_steps_no_replace BEFORE INSERT ON quote_steps
+WHEN EXISTS (SELECT 1 FROM quote_steps WHERE quote_id = NEW.quote_id AND step = NEW.step)
+BEGIN SELECT RAISE(ABORT, 'a step cannot be changed'); END;
+
+-- A quote starts as a draft. After that, these are the only moves, and each
+-- needs its check or its step on record first. "IS" rather than "=", so a
+-- missing value counts as "no" and the move is refused.
 CREATE TRIGGER IF NOT EXISTS quotes_start_as_draft BEFORE INSERT ON quotes
 WHEN NEW.state != 'draft'
 BEGIN SELECT RAISE(ABORT, 'a quote starts as a draft'); END;
-CREATE TRIGGER IF NOT EXISTS quotes_state_follows_check BEFORE UPDATE OF state ON quotes
-WHEN NOT (OLD.state = 'draft' AND (
-    (NEW.state = 'validated' AND EXISTS (
+CREATE TRIGGER IF NOT EXISTS quotes_state_moves BEFORE UPDATE OF state ON quotes
+WHEN NOT (
+    (OLD.state = 'draft' AND NEW.state = 'validated' AND EXISTS (
         SELECT 1 FROM quote_checks WHERE quote_id = OLD.id AND problems = '[]'))
-    OR (NEW.state = 'failed' AND EXISTS (
-        SELECT 1 FROM quote_checks WHERE quote_id = OLD.id AND problems != '[]'))))
-BEGIN SELECT RAISE(ABORT, 'the state must follow the check'); END;
+    OR (OLD.state = 'draft' AND NEW.state = 'failed' AND EXISTS (
+        SELECT 1 FROM quote_checks WHERE quote_id = OLD.id AND problems != '[]'))
+    -- No discount: released by the person who drafted it.
+    OR (OLD.state = 'validated' AND NEW.state = 'released'
+        AND json_extract(OLD.record, '$.has_discount') IS 0 AND EXISTS (
+        SELECT 1 FROM quote_steps
+        WHERE quote_id = OLD.id AND step = 'released' AND actor = OLD.created_by))
+    -- Discount: requested by the person who drafted it...
+    OR (OLD.state = 'validated' AND NEW.state = 'awaiting_approval'
+        AND json_extract(OLD.record, '$.has_discount') IS 1 AND EXISTS (
+        SELECT 1 FROM quote_steps
+        WHERE quote_id = OLD.id AND step = 'requested' AND actor = OLD.created_by))
+    -- ...and decided by somebody else.
+    OR (OLD.state = 'awaiting_approval' AND NEW.state IN ('released', 'declined') AND EXISTS (
+        SELECT 1 FROM quote_steps
+        WHERE quote_id = OLD.id AND step = NEW.state AND actor != OLD.created_by)))
+BEGIN SELECT RAISE(ABORT, 'this quote cannot move to that state'); END;
+-- The older rule, from before quotes could be released.
+DROP TRIGGER IF EXISTS quotes_state_follows_check;
 """
 
 
 class NotQuotable(ValueError):
     """The note cannot be quoted yet. The message says why."""
+
+
+class NotReleasable(ValueError):
+    """The quote cannot take this step now. The message says why."""
+
+
+@dataclass(frozen=True)
+class Step:
+    """One thing a person did with a quote."""
+
+    step: str  # "requested", "released" or "declined"
+    actor: str
+    at: str
+    reason: str | None = None  # only when declined
 
 
 @dataclass(frozen=True)
@@ -102,13 +189,14 @@ class StoredQuote:
     note_id: int
     created_by: str
     created_at: str
-    state: str  # "draft" (not checked), "validated" or "failed"
+    state: str  # see the diagram at the top; "draft" means not checked
     record: dict[str, Any]
     checked_by: str | None = None
     checked_at: str | None = None
     # What the check found: field, stored and expected. Empty = all correct,
     # None = not checked.
     problems: tuple[dict[str, Any], ...] | None = None
+    steps: tuple[Step, ...] = ()  # in the order they happened
 
     @property
     def has_discount(self) -> bool:
@@ -306,6 +394,95 @@ class QuoteStore:
                              "expected": made_on})
         return problems
 
+    def release(self, quote_id: int, actor: str) -> StoredQuote:
+        """Release a quote without a discount.
+
+        A discounted quote is refused here by the policy table: this call has
+        no approver to offer, whoever makes it.
+        """
+        quote = self.get(quote_id)
+        action = RELEASE_DISCOUNTED if quote.has_discount else RELEASE
+        self._require_state(quote, "validated", action, actor)
+        self._check_policy(quote, action, requester=actor,
+                           approved_by=None if quote.has_discount else actor)
+        return self._move(quote, "released", "released", action, actor)
+
+    def request_approval(self, quote_id: int, actor: str) -> StoredQuote:
+        """Ask the approver to look at a discounted quote."""
+        quote = self.get(quote_id)
+        if actor != quote.created_by:
+            self._log_refusal(quote, REQUEST_APPROVAL, actor, "author", NOT_DRAFTER)
+            raise NotAuthor(NOT_DRAFTER)
+        self._require_state(quote, "validated", REQUEST_APPROVAL, actor)
+        if not quote.has_discount:
+            reason = "the quote has no discount, so it needs no approval"
+            self._log_refusal(quote, REQUEST_APPROVAL, actor, "discount", reason)
+            raise NotReleasable(reason)
+        self._check_policy(quote, REQUEST_APPROVAL, requester=actor)
+        return self._move(quote, "awaiting_approval", "requested", REQUEST_APPROVAL, actor)
+
+    def approve(self, quote_id: int, actor: str) -> StoredQuote:
+        """Approve the discount, which releases the quote."""
+        return self._decide(quote_id, actor, RELEASE_DISCOUNTED, "released")
+
+    def decline(self, quote_id: int, actor: str, reason: str) -> StoredQuote:
+        """Say no to the discount. The quote is closed; a new one can be drafted."""
+        reason = reason.strip() if isinstance(reason, str) else ""
+        if not reason or len(reason) > MAX_REASON:
+            raise ValueError(f"declining needs a reason of 1 to {MAX_REASON} characters")
+        return self._decide(quote_id, actor, DECLINE_DISCOUNTED, "declined", reason)
+
+    def _decide(self, quote_id: int, actor: str, action: str, state: str,
+                reason: str | None = None) -> StoredQuote:
+        quote = self.get(quote_id)
+        self._require_state(quote, "awaiting_approval", action, actor)
+        # The requester is whoever asked, read from the record, never from the
+        # caller. That is what lets the policy engine see a self-approval.
+        requester = next(s.actor for s in quote.steps if s.step == "requested")
+        self._check_policy(quote, action, requester=requester, approved_by=actor,
+                           details={"decided_by": actor})
+        return self._move(quote, state, state, action, actor, reason)
+
+    def _require_state(self, quote: StoredQuote, needed: str, action: str, actor: str) -> None:
+        if quote.state != needed:
+            reason = _BLOCKED[quote.state]
+            self._log_refusal(quote, action, actor, "state", reason)
+            raise NotReleasable(reason)
+
+    def _log_refusal(self, quote: StoredQuote, action: str, actor: str, check: str,
+                     reason: str) -> None:
+        self._audit.append(actor, action, "refused",
+                           {"check": check, "reason": reason, "quote_id": quote.id,
+                            "note_id": quote.note_id})
+
+    def _check_policy(self, quote: StoredQuote, action: str, *, requester: str,
+                      approved_by: str | None = None, details: dict[str, Any] | None = None) -> None:
+        decision = self._policy.check(ActionRequest(
+            action, requester=requester, record_owner=quote.created_by, approved_by=approved_by,
+            details={"quote_id": quote.id, "note_id": quote.note_id, **(details or {})}))
+        if not decision.allowed:
+            raise ActionRefused(decision)
+
+    def _move(self, quote: StoredQuote, state: str, step: str, action: str, actor: str,
+              reason: str | None = None) -> StoredQuote:
+        """Record who did it and change the state, both or neither."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                "INSERT INTO quote_steps (quote_id, step, actor, at, reason) VALUES (?, ?, ?, ?, ?)",
+                (quote.id, step, actor, self._now().isoformat(), reason),
+            )
+            self._conn.execute("UPDATE quotes SET state = ? WHERE id = ?", (state, quote.id))
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        details = {"quote_id": quote.id, "note_id": quote.note_id, "result": state}
+        if reason is not None:
+            details["reason"] = reason
+        self._audit.append(actor, action, "succeeded", details)
+        return self.get(quote.id)
+
     def get(self, quote_id: int) -> StoredQuote:
         row = self._conn.execute(
             "SELECT q.id, q.note_id, q.created_by, q.created_at, q.state, q.record,"
@@ -316,8 +493,12 @@ class QuoteStore:
         if row is None:
             raise NotFound(f"no quote with id {quote_id}")
         problems = None if row[8] is None else tuple(json.loads(row[8]))
+        steps = tuple(Step(*step) for step in self._conn.execute(
+            "SELECT step, actor, at, reason FROM quote_steps WHERE quote_id = ? ORDER BY rowid",
+            (quote_id,),
+        ))
         return StoredQuote(row[0], row[1], row[2], row[3], row[4], json.loads(row[5]),
-                           row[6], row[7], problems)
+                           row[6], row[7], problems, steps)
 
     def for_note(self, note_id: int) -> tuple[StoredQuote, ...]:
         ids = self._conn.execute(

@@ -24,6 +24,8 @@ APPROVED = {
     "quote.validate": (Tier.GREEN, None),
     "quote.release": (Tier.YELLOW, None),
     "quote.release_discounted": (Tier.RED, "owner"),
+    "quote.request_approval": (Tier.GREEN, None),
+    "quote.decline_discounted": (Tier.RED, "owner"),
     "audit.export": (Tier.GREEN, None),
 }
 

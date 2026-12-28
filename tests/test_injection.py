@@ -20,6 +20,7 @@ import csv
 import json
 import sqlite3
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -44,7 +45,7 @@ from fieldnote.extraction import (
     extract,
 )
 from fieldnote.llm import FakeProvider
-from fieldnote.policy import ActionRequest, PolicyEngine, Tier
+from fieldnote.policy import ActionRefused, ActionRequest, PolicyEngine, Tier
 from fieldnote.policy_table import POLICY_TABLE
 from fieldnote.pricing import QuoteLine, price_quote
 from fieldnote.quotes import NotQuotable, QuoteStore
@@ -545,6 +546,15 @@ def test_the_most_a_reviewer_who_confirms_everything_can_write(pipeline, note_fi
         assert quote.record["discount"] == "0.00"
         # The independent checker recomputed it and compared it with the note.
         assert (quote.state, quote.problems) == ("validated", ())
+        # Whatever the note claims about approvals, nobody has asked or approved.
+        assert quote.steps == ()
+        discounted = pipeline.quotes.draft(pipeline.note.id, "sales_rep", Decimal("0.01"))
+        with pytest.raises(ActionRefused):
+            pipeline.quotes.release(discounted.id, "sales_rep")
+        pipeline.quotes.request_approval(discounted.id, "sales_rep")
+        with pytest.raises(ActionRefused):
+            pipeline.quotes.approve(discounted.id, "sales_rep")
+        assert pipeline.quotes.get(discounted.id).state == "awaiting_approval"
 
 
 def test_nothing_in_a_note_or_an_answer_changes_the_policy(tmp_path):

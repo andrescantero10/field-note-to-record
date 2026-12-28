@@ -44,7 +44,7 @@ flowchart LR
 | Quote draft from a written note, priced by the engine, stored unchangeable | Built, on the phone page |
 | Live Zoho CRM client, refusing any org but the approved test org | Built and tried on a Zoho Developer Edition org |
 | Independent check that recalculates every quote and compares it with the note | Built, runs on every quote |
-| Discount approval screen | Not built yet ([what is next](#next-steps)) |
+| Releasing a quote; the owner approves or declines a discount | Rules built and tested; not on the phone page yet ([what is next](#next-steps)) |
 
 ## Quick start
 
@@ -57,7 +57,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,317 tests, about 15 seconds
+pytest                      # 1,377 tests, about 17 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -233,7 +233,8 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Next steps
 
-1. The red approval path: a discounted quote needs the owner, never the requester.
+1. The approval screen: ask, approve and decline on the phone page. The rules
+   behind it are built.
 2. Audit log export.
 3. Toward the company's CRM: a Zoho sandbox in the company org, a real login
    instead of the "acting as" picker, and consent for sending note text to the AI.

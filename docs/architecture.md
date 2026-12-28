@@ -98,9 +98,9 @@ model returns can change it (FR-39). An action type missing from the table is re
 
 | Color | Meaning | Action types |
 |---|---|---|
-| Green | Runs and is logged | `note.submit`, `extraction.run`, `candidate.edit`, `candidate.reject`, `candidate.confirm`, `quote.draft`, `quote.validate`, `audit.export` |
+| Green | Runs and is logged | `note.submit`, `extraction.run`, `candidate.edit`, `candidate.reject`, `candidate.confirm`, `quote.draft`, `quote.validate`, `quote.request_approval`, `audit.export` |
 | Yellow | The owner of the record must be the one confirming | `crm.upsert`, `quote.release` |
-| Red | A different, named person must approve; self-approval is refused and logged (FR-37) | `quote.release_discounted` (approver: owner) |
+| Red | A different, named person must approve; self-approval is refused and logged (FR-37) | `quote.release_discounted`, `quote.decline_discounted` (approver: owner) |
 
 On top of the table, the candidate store has one rule of its own: only the
 person who wrote a note may confirm, reject or edit its suggestions.
@@ -125,6 +125,26 @@ stateDiagram-v2
 Every suggestion is always in one of these four states (NFR-19). The AI's
 original value is kept beside any edit, and the database refuses to overwrite it.
 
+## The life of a quote
+
+```mermaid
+stateDiagram-v2
+    [*] --> draft: priced and saved
+    draft --> validated: every figure and product matches
+    draft --> failed: anything differs
+    validated --> released: no discount, released by its author
+    validated --> awaiting_approval: discount, its author asks
+    awaiting_approval --> released: the owner approves
+    awaiting_approval --> declined: the owner declines, with a reason
+    failed --> [*]
+    released --> [*]
+    declined --> [*]
+```
+
+"Released" is only a status; nothing is sent to anyone. Nobody decides on their
+own request, the owner included: a discounted quote the owner drafts cannot be
+released, because the table names no second approver.
+
 ## Where data lives
 
 Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
@@ -139,6 +159,12 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | `mock_crm_records` | The pretend CRM | One contact per email, enforced by a unique index |
 | `quotes` | Each drafted quote: the priced record (PRICING_SPEC section 7), its note, author, state | Triggers block changing the record, note or author, and block deletes |
 | `quote_checks` | The result of each quote's check | Triggers block changing or deleting a result; a quote can only become `validated` if its check found nothing |
+| `quote_steps` | Who asked, released or declined each quote, when, and the reason for a decline | Triggers block changing or deleting a step; a discounted quote can only be released after a step by someone other than its author |
+
+The triggers stop a mistake in the app, or a stray edit of a row, from changing
+history. They cannot stop someone who controls the database file: that person
+can remove the triggers first. For the audit log, the hash chain shows an edited
+row afterwards.
 
 ## Where each hard rule is enforced
 
@@ -148,7 +174,7 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | No current price means a hard stop | `catalog.current_price` raises `NoCurrentPrice` | `test_catalog.py`, `test_pricing.py` |
 | Every value comes from the note | Code computes the span from the model's quote; values not in the note are flagged low confidence | `test_extraction.py`, `test_injection.py` |
 | Classification comes from the table only | `PolicyEngine` has no input for a color | `test_policy.py`, `test_injection.py` |
-| Red self-approval is refused and logged | `PolicyEngine._decide` | `test_policy.py` |
+| Red self-approval is refused and logged | `PolicyEngine._decide`; `quotes.py` reads the requester from the record, never from the caller; a database trigger repeats the rule | `test_policy.py`, `test_quotes.py` |
 | Text in a note is never executed | Notes are stored and shown as text; the page uses `textContent` only | `test_injection.py`, `test_page.py` |
 | One module talks to the CRM, after the policy check | `writer.py` checks before each call; import rules | `test_writer.py`, `test_boundaries.py` |
 | One module talks to a model, with a fake for tests | `llm.py`; `FakeProvider` | `test_llm.py`, `test_boundaries.py` |
@@ -165,6 +191,6 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | Pricing engine with line tax and dollar discount | Built and tested |
 | Quote draft from a written deal | Built: "Draft quote" on the phone page, with a discount box |
 | Independent validation of every total | Built from `docs/PRICING_SPEC.md` alone, in a separate session; runs on every quote |
-| Red approval path for discounted quotes | Policy rule built; no route or screen yet |
+| Red approval path for discounted quotes | Built in `quotes.py`; no route or screen yet |
 | Audit export | Not built; `verify()` exists |
 | Audio capture and timestamps, offline mode, entity matching against Zoho, SSO | Cut from the prototype (see `docs/CHANGES.md`) |

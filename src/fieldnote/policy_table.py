@@ -32,7 +32,9 @@ POLICY_TABLE = MappingProxyType({
     "quote.draft":              Rule(Tier.GREEN),
     "quote.validate":           Rule(Tier.GREEN),
     "quote.release":            Rule(Tier.YELLOW),
+    "quote.request_approval":   Rule(Tier.GREEN),
     "quote.release_discounted": Rule(Tier.RED, approver="owner"),
+    "quote.decline_discounted": Rule(Tier.RED, approver="owner"),
 
     # Audit
     "audit.export":      Rule(Tier.GREEN),

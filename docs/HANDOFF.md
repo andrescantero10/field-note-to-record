@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1317 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1377 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -51,7 +51,8 @@ trusting this section.
 | `038f7b6` | Task 13b: quote routes and page area |
 | `860fcb5` | Task 10b: `ZohoCrm`, `scripts/zoho_connect.py` |
 | `0e3e1eb` | Task 14: `validation.py` (independent checker, fresh session) |
-| "Check every quote" (see `git log`) | Task 14b: the checker connected to `quotes.py` and the page |
+| `24f2104` | Task 14b: the checker connected to `quotes.py` and the page |
+| "Add quote release" (see `git log`) | Task 15a: release, request, approve, decline in `quotes.py` |
 
 Each built task has an "As built" block under its heading in section 7. Read
 the block before touching that module; it lists what later tasks depend on.
@@ -88,8 +89,8 @@ and make a paid call.
 
 ### Start here next
 
-**Next: Task 15 (the owner approves or refuses a discounted quote).** Tasks 1
-to 14 are done; see the "As built" blocks in section 7, Task 14 included. Then
+**Next: Task 15b (the approval on the phone page).** Tasks 1 to 14 and 15a are
+done; see the "As built" blocks in section 7, Task 15a included. Then
 Task 16 (audit export) and Task 18 (demo script).
 
 The course submission is done: the Final Project report was submitted on
@@ -316,7 +317,7 @@ Do not reopen these unless the developer does.
 | Decision | Detail |
 |---|---|
 | Audit log | Append-only by three layers. Outcomes are exactly `allowed`, `refused`, `succeeded`, `failed`. The log does not validate `action_type`. |
-| Policy table | A Python file, read-only mapping. Red rules name their approver. Only `quote.release_discounted` is red (approver `owner`); `crm.upsert` and `quote.release` are yellow; the rest are green. |
+| Policy table | A Python file, read-only mapping. Red rules name their approver. `quote.release_discounted` and `quote.decline_discounted` are red (approver `owner`); `crm.upsert` and `quote.release` are yellow; the rest are green. |
 | Actors | Plain strings: `sales_rep`, `owner`, `system`. The web API takes the acting user from the `X-Acting-As` header (`sales_rep` or `owner`); no login (section 9). Decided 2026-11-16. |
 | Writing to the CRM | A note is written whole, when nothing is pending and the account and contact names are confirmed; then it is locked. Deal name is account plus note date. A due field typed as a date is sent as one; other words go into the task subject. Decided 2026-11-16. |
 | Who reviews a note | Only its author confirms, rejects, edits or re-extracts. Either user may read it. Enforced in the store and logged. Decided 2026-11-16. |
@@ -939,6 +940,32 @@ session), then `QuoteStore.validate()` here.
 - `sales_rep` requests; `owner` approves. An approval by the requester is refused
   and logged. Show the refusal in the demo.
 - "Released" only changes a status. Nothing is sent to anyone.
+
+**As built, 15a, 2026-12-28** (rules only, in `quotes.py`; no routes yet).
+- `release(id, actor)`, `request_approval(id, actor)`, `approve(id, actor)`,
+  `decline(id, actor, reason)`; each returns the updated `StoredQuote`. States:
+  `validated`, `awaiting_approval`, `released`, `declined` (diagram in
+  `docs/architecture.md`).
+- `StoredQuote.steps` is a tuple of `Step(step, actor, at, reason)`, from the
+  unchangeable table `quote_steps`.
+- Errors: `ActionRefused` (policy), `NotAuthor` (asking for someone else's
+  quote), `NotReleasable` (wrong state; the message says why), `ValueError` (no
+  reason, or over 500 characters). All but the last are logged.
+- Two policy rows added with the developer's approval: `quote.request_approval`
+  (green) and `quote.decline_discounted` (red, owner).
+- In the policy log entry for an approval, `actor` is the person who asked and
+  `approved_by` is the owner. The "succeeded" entry has the owner as `actor`.
+- Trigger `quotes_state_moves` replaced `quotes_state_follows_check`, which is
+  dropped on opening an older database. A new state needs the same treatment.
+- `INSERT OR REPLACE` got past the "no update, no delete" triggers from Tasks 13
+  and 14b, so `quotes`, `quote_checks` and `quote_steps` also have a
+  `*_no_replace` trigger. **Still open for `audit_events` (its hash chain does
+  notice), `notes`, `note_locks` and `candidates`.**
+
+**15b, to build:** routes for the four steps, `steps` in the quote JSON, a
+"waiting for your approval" list for the owner, and buttons on the quote card.
+`NotReleasable` is a `ValueError`, which the API already answers with 400 and
+its message.
 
 #### Task 16: audit export
 

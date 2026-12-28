@@ -25,7 +25,7 @@ from fieldnote.extraction import check_model_output
 from fieldnote.policy import ActionRefused, PolicyEngine
 from fieldnote.policy_table import POLICY_TABLE
 from fieldnote.pricing import QuoteLine, price_quote
-from fieldnote.quotes import NotQuotable, QuoteStore
+from fieldnote.quotes import NotQuotable, NotReleasable, QuoteStore, Step
 from fieldnote.validation import check_quote
 from fieldnote.writer import Writer
 
@@ -488,9 +488,9 @@ def test_a_policy_refusal_leaves_the_quote_unchecked(tmp_path):
         app.close()
 
 
-def unchecked_quote(app):
+def unchecked_quote(app, checked=None):
     """A quote saved but not checked, written straight into the database."""
-    checked = app.quotes.draft(app.note(), REP)
+    checked = checked or app.quotes.draft(app.note(), REP)
     conn = sqlite3.connect(app.db_path)
     with conn:
         new_id = conn.execute(
@@ -530,6 +530,11 @@ def test_the_database_never_lets_a_failed_quote_become_validated(app, monkeypatc
         refused_by_database(app, "UPDATE quotes SET state = ? WHERE id = ?", state, quote.id)
     refused_by_database(app, "UPDATE quote_checks SET problems = '[]' WHERE quote_id = ?", quote.id)
     refused_by_database(app, "DELETE FROM quote_checks WHERE quote_id = ?", quote.id)
+    # "Insert or replace" swaps a whole row without counting as an update or a delete.
+    refused_by_database(app, "INSERT OR REPLACE INTO quote_checks"
+                             " SELECT quote_id, checked_by, checked_at, '[]' FROM quote_checks")
+    refused_by_database(app, "INSERT OR REPLACE INTO quotes"
+                             " SELECT id, note_id, created_by, created_at, 'draft', record FROM quotes")
     assert app.quotes.get(quote.id) == quote
 
 
@@ -553,3 +558,305 @@ def test_the_engine_and_the_checker_agree_and_a_cent_is_always_noticed(picks, da
     assert check_quote(record, CATALOG_PATH) == []
     record[field] = str(Decimal(record[field]) + A_CENT)
     assert [p.field for p in check_quote(record, CATALOG_PATH)] == [field]
+
+
+# --- Releasing a quote, and the owner's approval of a discount -----------------------------------
+#
+# "Released" is only a status. Nothing is sent to anyone.
+
+OWNER = "owner"
+NOW = "2026-11-14T15:00:00+00:00"
+TOO_MUCH = "too much for a first order"
+
+
+def plain(app, author=REP):
+    return app.quotes.draft(app.note(author=author), author)
+
+
+def discounted(app, author=REP):
+    return app.quotes.draft(app.note(author=author), author, Decimal("500"))
+
+
+def waiting(app, author=REP):
+    return app.quotes.request_approval(discounted(app, author).id, author)
+
+
+def test_the_salesperson_releases_a_quote_without_a_discount(app):
+    quote = plain(app)
+
+    released = app.quotes.release(quote.id, REP)
+
+    assert released.state == "released"
+    assert released.steps == (Step("released", REP, NOW),)
+    assert released.record == quote.record
+    assert app.quotes.get(quote.id) == released
+    log = app.log("quote.release")
+    assert [(actor, outcome) for actor, outcome, _ in log] == [(REP, "allowed"), (REP, "succeeded")]
+    assert log[0][2]["tier"] == "yellow"
+    assert log[1][2] == {"quote_id": quote.id, "note_id": quote.note_id, "result": "released"}
+
+
+def test_nobody_else_releases_the_salespersons_quote(app):
+    quote = plain(app)
+    with pytest.raises(ActionRefused, match="other than the record owner"):
+        app.quotes.release(quote.id, OWNER)
+    assert app.quotes.get(quote.id) == quote
+    assert [(actor, outcome) for actor, outcome, _ in app.log("quote.release")] == [(OWNER, "refused")]
+
+
+@pytest.mark.parametrize("actor", [REP, OWNER])
+def test_a_discounted_quote_cannot_skip_the_approval(app, actor):
+    quote = discounted(app)
+    with pytest.raises(ActionRefused, match="needs approval by owner"):
+        app.quotes.release(quote.id, actor)
+    assert app.quotes.get(quote.id) == quote
+    assert app.log("quote.release") == []  # never treated as an ordinary release
+    ((who, outcome, details),) = app.log("quote.release_discounted")
+    assert (who, outcome, details["tier"]) == (actor, "refused", "red")
+
+
+def test_the_owner_approves_a_discount(app):
+    quote = discounted(app)
+
+    asked = app.quotes.request_approval(quote.id, REP)
+    assert (asked.state, asked.steps) == ("awaiting_approval", (Step("requested", REP, NOW),))
+
+    approved = app.quotes.approve(quote.id, OWNER)
+    assert approved.state == "released"
+    assert approved.steps == (Step("requested", REP, NOW), Step("released", OWNER, NOW))
+    assert approved.record == quote.record
+
+    assert [(actor, outcome) for actor, outcome, _ in app.log("quote.request_approval")] == [
+        (REP, "allowed"), (REP, "succeeded")]
+    decision, result = app.log("quote.release_discounted")
+    assert decision[:2] == (REP, "allowed")  # the requester's action, approved by the owner
+    assert (decision[2]["tier"], decision[2]["approved_by"]) == ("red", OWNER)
+    assert result == (OWNER, "succeeded",
+                      {"quote_id": quote.id, "note_id": quote.note_id, "result": "released"})
+
+
+def test_the_owner_declines_a_discount_with_a_reason(app):
+    quote = waiting(app)
+
+    declined = app.quotes.decline(quote.id, OWNER, f"  {TOO_MUCH} ")
+
+    assert declined.state == "declined"
+    assert declined.steps[-1] == Step("declined", OWNER, NOW, TOO_MUCH)
+    decision, result = app.log("quote.decline_discounted")
+    assert (decision[1], decision[2]["tier"], decision[2]["approved_by"]) == ("allowed", "red", OWNER)
+    assert result == (OWNER, "succeeded", {"quote_id": quote.id, "note_id": quote.note_id,
+                                           "result": "declined", "reason": TOO_MUCH})
+    # The way forward is a new quote for the same note.
+    assert app.quotes.draft(quote.note_id, REP, Decimal("100")).state == "validated"
+
+
+@pytest.mark.parametrize("reason", ["", "   ", "x" * 501, None])
+def test_declining_needs_a_short_reason(app, reason):
+    quote = waiting(app)
+    with pytest.raises(ValueError, match="reason"):
+        app.quotes.decline(quote.id, OWNER, reason)
+    assert app.quotes.get(quote.id) == quote
+
+
+@pytest.mark.parametrize("author", [REP, OWNER])
+def test_nobody_decides_on_their_own_discount(app, author):
+    # The owner too: the approver must always be someone else.
+    quote = waiting(app, author)
+    with pytest.raises(ActionRefused, match="self-approval is not allowed"):
+        app.quotes.approve(quote.id, author)
+    with pytest.raises(ActionRefused, match="self-approval is not allowed"):
+        app.quotes.decline(quote.id, author, TOO_MUCH)
+    assert app.quotes.get(quote.id) == quote
+    for action in ("quote.release_discounted", "quote.decline_discounted"):
+        ((who, outcome, details),) = app.log(action)
+        assert (who, outcome, details["approved_by"]) == (author, "refused", author)
+
+
+def test_only_the_named_approver_decides(app):
+    quote = waiting(app, OWNER)
+    with pytest.raises(ActionRefused, match="someone other than owner"):
+        app.quotes.approve(quote.id, REP)
+    with pytest.raises(ActionRefused, match="someone other than owner"):
+        app.quotes.decline(quote.id, REP, TOO_MUCH)
+    assert app.quotes.get(quote.id) == quote
+    assert app.log("quote.release_discounted")[0][2]["request_details"]["decided_by"] == REP
+
+
+def test_only_the_person_who_drafted_it_asks_for_approval(app):
+    quote = discounted(app)
+    with pytest.raises(NotAuthor):
+        app.quotes.request_approval(quote.id, OWNER)
+    assert app.quotes.get(quote.id) == quote
+    assert [(actor, outcome) for actor, outcome, _ in app.log("quote.request_approval")] == [
+        (OWNER, "refused")]
+
+
+def test_a_quote_without_a_discount_needs_no_approval(app):
+    quote = plain(app)
+    with pytest.raises(NotReleasable, match="no discount"):
+        app.quotes.request_approval(quote.id, REP)
+    assert app.quotes.get(quote.id) == quote
+
+
+STEPS = {
+    "release": lambda app, q: app.quotes.release(q.id, REP),
+    "request": lambda app, q: app.quotes.request_approval(q.id, REP),
+    "approve": lambda app, q: app.quotes.approve(q.id, OWNER),
+    "decline": lambda app, q: app.quotes.decline(q.id, OWNER, TOO_MUCH),
+}
+
+
+def failed(app, monkeypatch, discount):
+    with monkeypatch.context() as m:
+        m.setattr(quotes_module, "price_quote", wrong_total)
+        return app.quotes.draft(app.note(), REP, Decimal(discount))
+
+
+def unchecked(app, monkeypatch, discount):
+    checked = app.quotes.draft(app.note(), REP, Decimal(discount))
+    return app.quotes.get(unchecked_quote(app, checked))
+
+
+def released(app, monkeypatch, discount):
+    if discount == "0":
+        return app.quotes.release(plain(app).id, REP)
+    return app.quotes.approve(waiting(app).id, OWNER)
+
+
+def declined(app, monkeypatch, discount):
+    return app.quotes.decline(waiting(app).id, OWNER, TOO_MUCH)
+
+
+@pytest.mark.parametrize("step", STEPS)
+@pytest.mark.parametrize("make, discount, why", [
+    (failed, "0", "failed its check"), (failed, "500", "failed its check"),
+    (unchecked, "0", "not been checked"), (unchecked, "500", "not been checked"),
+    (released, "0", "already released"), (released, "500", "already released"),
+    (declined, "500", "declined"),
+])
+def test_these_quotes_never_move(app, monkeypatch, make, discount, why, step):
+    quote = make(app, monkeypatch, discount)
+    before = len(app.audit.events())
+    with pytest.raises(NotReleasable, match=why):
+        STEPS[step](app, quote)
+    assert app.quotes.get(quote.id) == quote
+    (event,) = app.audit.events()[before:]  # the attempt is on record
+    assert (event.outcome, event.details["quote_id"]) == ("refused", quote.id)
+
+
+@pytest.mark.parametrize("step", ["approve", "decline"])
+def test_the_owner_cannot_decide_before_being_asked(app, step):
+    quote = discounted(app)
+    with pytest.raises(NotReleasable, match="nobody has asked"):
+        STEPS[step](app, quote)
+    assert app.quotes.get(quote.id) == quote
+
+
+@pytest.mark.parametrize("step", ["release", "request"])
+def test_a_waiting_quote_waits_for_the_owner(app, step):
+    quote = waiting(app)
+    with pytest.raises(NotReleasable, match="waiting for approval"):
+        STEPS[step](app, quote)
+    assert app.quotes.get(quote.id) == quote
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_an_unknown_quote_is_not_found(app, step):
+    with pytest.raises(NotFound):
+        STEPS[step](app, dataclasses.replace(plain(app), id=999))
+
+
+@pytest.mark.parametrize("action, make, step", [
+    ("quote.release", plain, "release"),
+    ("quote.request_approval", discounted, "request"),
+    ("quote.release_discounted", waiting, "approve"),
+    ("quote.decline_discounted", waiting, "decline"),
+])
+def test_a_step_missing_from_the_policy_table_is_refused(tmp_path, action, make, step):
+    app = App(tmp_path / "app.db", {k: v for k, v in POLICY_TABLE.items() if k != action})
+    try:
+        quote = make(app)
+        with pytest.raises(ActionRefused, match="not in policy table"):
+            STEPS[step](app, quote)
+        assert app.quotes.get(quote.id) == quote
+    finally:
+        app.close()
+
+
+def add_step(app, quote_id, step, actor, reason=None):
+    conn = sqlite3.connect(app.db_path)
+    with conn:
+        conn.execute("INSERT INTO quote_steps VALUES (?, ?, ?, ?, ?)",
+                     (quote_id, step, actor, NOW, reason))
+    conn.close()
+
+
+def set_state(app, quote_id, state):
+    refused_by_database(app, "UPDATE quotes SET state = ? WHERE id = ?", state, quote_id)
+
+
+def test_the_database_refuses_a_release_nobody_made(app):
+    for quote in (plain(app), discounted(app), waiting(app)):
+        for state in ("released", "declined"):
+            set_state(app, quote.id, state)
+        assert app.quotes.get(quote.id) == quote
+
+
+def test_the_database_refuses_a_discount_released_without_a_second_person(app):
+    alone = discounted(app)
+    add_step(app, alone.id, "released", REP)
+    set_state(app, alone.id, "released")  # never asked
+
+    own = waiting(app)
+    add_step(app, own.id, "released", REP)
+    set_state(app, own.id, "released")  # approved by the person who asked
+
+    also_own = waiting(app)
+    add_step(app, also_own.id, "declined", REP, TOO_MUCH)
+    set_state(app, also_own.id, "declined")
+
+
+def test_the_database_refuses_someone_elses_release_or_request(app):
+    quote = plain(app)
+    add_step(app, quote.id, "released", OWNER)
+    set_state(app, quote.id, "released")
+
+    quote = discounted(app)
+    add_step(app, quote.id, "requested", OWNER)
+    set_state(app, quote.id, "awaiting_approval")
+
+    quote = plain(app)  # nothing to approve on a quote without a discount
+    add_step(app, quote.id, "requested", REP)
+    set_state(app, quote.id, "awaiting_approval")
+
+
+def test_the_database_keeps_every_step_and_final_state(app):
+    approved = app.quotes.approve(waiting(app).id, OWNER)
+    refused = app.quotes.decline(waiting(app).id, OWNER, TOO_MUCH)
+
+    refused_by_database(app, "UPDATE quote_steps SET actor = 'sales_rep'")
+    refused_by_database(app, "DELETE FROM quote_steps")
+    refused_by_database(app, "INSERT OR REPLACE INTO quote_steps"
+                             " SELECT quote_id, step, 'someone', at, reason FROM quote_steps")
+    for quote in (approved, refused):
+        for state in ("draft", "validated", "failed", "awaiting_approval", "released", "declined"):
+            if state != quote.state:
+                set_state(app, quote.id, state)
+        assert app.quotes.get(quote.id) == quote
+
+
+def test_a_database_made_before_approvals_can_release_quotes(tmp_path):
+    # An older database holds a rule under this name that allows no release.
+    app = App(tmp_path / "app.db")
+    quote = plain(app)
+    app.close()
+    conn = sqlite3.connect(tmp_path / "app.db")
+    conn.execute("CREATE TRIGGER quotes_state_follows_check BEFORE UPDATE OF state ON quotes"
+                 " WHEN OLD.state != 'draft' BEGIN SELECT RAISE(ABORT, 'the state must follow the check'); END")
+    conn.close()
+
+    app = App(tmp_path / "app.db")
+    try:
+        assert app.quotes.release(quote.id, REP).state == "released"
+    finally:
+        app.close()
