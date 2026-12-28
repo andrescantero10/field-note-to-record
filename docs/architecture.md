@@ -35,6 +35,7 @@ flowchart LR
     store --> audit
     writer --> audit
     quotes --> pricing
+    quotes --> check["Independent checker<br/>validation.py"]
     quotes -.checks.-> policy
     quotes --> audit
 ```
@@ -53,7 +54,8 @@ file and fails the build if a module imports something it may not.
 | `writer.py` | Call the CRM adapter, after a policy check for each record | Write a note that is not fully reviewed |
 | `api.py` | Hand requests to the store, extraction and writer | Import the CRM adapter, or hold rules of its own |
 | `pricing.py` | Produce every figure, from `data/catalog.csv` only | Use anything the model returned |
-| `quotes.py` | Price a written note's confirmed items through `pricing.py` and store the result | Import the model adapter, the extraction step or the CRM adapter |
+| `validation.py` | Read the catalog file and recalculate a quote | Import any other project module; the pricing engine may not import it either |
+| `quotes.py` | Price a written note's confirmed items through `pricing.py`, store the result and have `validation.py` check it | Import the model adapter, the extraction step or the CRM adapter |
 | every other module | Use the standard library and the modules above | Import a model SDK, an HTTP library or the CRM adapter |
 
 There is no module that sends anything to a customer and no module that posts
@@ -136,6 +138,7 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | `crm_links` | Which CRM record each note produced | One row per note and record kind, so nothing is written twice |
 | `mock_crm_records` | The pretend CRM | One contact per email, enforced by a unique index |
 | `quotes` | Each drafted quote: the priced record (PRICING_SPEC section 7), its note, author, state | Triggers block changing the record, note or author, and block deletes |
+| `quote_checks` | The result of each quote's check | Triggers block changing or deleting a result; a quote can only become `validated` if its check found nothing |
 
 ## Where each hard rule is enforced
 
@@ -161,7 +164,7 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | Live Zoho client (Developer Edition org) | Built; tried live: an account, contact, deal and task written and linked |
 | Pricing engine with line tax and dollar discount | Built and tested |
 | Quote draft from a written deal | Built: "Draft quote" on the phone page, with a discount box |
-| Independent validation of every total | Not built; must be written from `docs/PRICING_SPEC.md` in a separate session |
+| Independent validation of every total | Built from `docs/PRICING_SPEC.md` alone, in a separate session; runs on every quote |
 | Red approval path for discounted quotes | Policy rule built; no route or screen yet |
 | Audit export | Not built; `verify()` exists |
 | Audio capture and timestamps, offline mode, entity matching against Zoho, SSO | Cut from the prototype (see `docs/CHANGES.md`) |

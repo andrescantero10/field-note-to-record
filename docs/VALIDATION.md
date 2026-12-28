@@ -8,9 +8,9 @@ Solution Design Report.
 
 | Evidence | Result |
 |---|---|
-| Automated tests | **1,127 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
+| Automated tests | **1,317 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
 | Hostile inputs | 10 sample notes × 11 hostile model answers, run three ways (330 runs): nothing bad happened in any of them |
-| Deliberate breaks ("mutation checks") | Over 150 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
+| Deliberate breaks ("mutation checks") | Over 220 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
 | Real model calls | 4 calls to Claude Opus 5.5 with invented notes; one result led to a code change |
 | Real CRM | Records written to a Zoho CRM Developer Edition org and checked in Zoho |
 | Manual checks | The phone page driven in a real browser at phone size, normal and failure paths |
@@ -20,7 +20,7 @@ Solution Design Report.
 | File | Tests | What it proves |
 |---|---|---|
 | `test_injection.py` | 339 | Hostile notes and a hostile model cannot confirm, write, quote, price or approve anything |
-| `test_api.py` | 198 | Every web route: who may call it, bad input, refusals, the write and quote routes |
+| `test_api.py` | 199 | Every web route: who may call it, bad input, refusals, the write and quote routes |
 | `test_extraction.py` | 78 | Spans come from the note, "not stated" when absent, only allowed keys survive, no prices |
 | `test_candidates.py` | 66 | Confirm, reject, edit; the one-by-one rule; the author-only rule; the lock |
 | `test_crm.py` | 62 | The CRM adapter has four actions only; the mock behaves like the real CRM |
@@ -30,8 +30,9 @@ Solution Design Report.
 | `test_catalog.py` | 40 | Dated prices, discontinued and future products, hard stops |
 | `test_pricing.py` | 36 | Line tax, totals and discount, including worked examples from the spec and random properties |
 | `test_writer.py` | 35 | Write once, policy check before every CRM call, retry after a failure, lock |
-| `test_quotes.py` | 24 | A written note priced exactly as the engine prices it (worked example A); refusals; a stored quote cannot be changed |
-| `test_boundaries.py` | 36 | Which module may import a model SDK, an HTTP library or the CRM adapter |
+| `test_validation.py` | 170 | The independent checker: worked examples, one figure tampered at a time, bad data, broken catalogs, random quotes |
+| `test_quotes.py` | 39 | A written note priced exactly as the engine prices it (worked example A); refusals; a stored quote cannot be changed; every quote is checked, and a wrong one fails for good |
+| `test_boundaries.py` | 40 | Which module may import a model SDK, an HTTP library or the CRM adapter |
 | `test_policy.py` | 28 | Green, yellow, red; unknown types refused; self-approval refused |
 | `test_audit.py` | 19 | Append-only log; the hash chain detects an edited entry |
 | `test_policy_table.py`, `test_config.py`, `test_smoke.py` | 18 | The real policy table, settings loading, the package imports |
@@ -62,7 +63,7 @@ stated), **Not built**.
 | FR-27 | A quote from a confirmed deal | Built: "Draft quote" uses the confirmed products and quantities of a written note, with no re-entry | `test_quotes.py`, `test_api.py`; browser check |
 | FR-33 | Each figure's source is visible in review | Partial: each line shows its unit price and tax and the quote shows its price date; the catalog row's date is stored but not shown | `test_quotes.py` |
 | FR-28 | Each figure points to the catalog row it came from | Built: every stored line keeps the effective date of the catalog row used | `test_quotes.py`, `test_pricing.py` |
-| FR-30 | Independent recomputation of every total | Not built | — |
+| FR-30 | Independent recomputation of every total; a mismatch blocks approval | Partial: every quote is recalculated by code that shares nothing with the engine and compared with the confirmed note; a mismatch marks it `failed` for good. The approval it blocks is not built yet | `test_validation.py`, `test_quotes.py`; browser check |
 | FR-31 | No current price means a hard stop | Built: the quote stops, names the product and the reason, stores nothing, and logs it | `test_quotes.py`, `test_catalog.py` |
 | FR-32 | Any discount is classed Red | Partial: each stored quote says whether it has a discount, and the table makes releasing one red; the release step is not built | `test_quotes.py`, `test_policy_table.py` |
 | FR-37 | Red needs a different named approver; self-approval refused and logged | Built in the policy engine | `test_policy.py` |
@@ -126,6 +127,8 @@ show the tests notice. Examples, and the counts recorded per task in
 | Writer | 17 | the policy answer ignored; a task created twice |
 | Write button | 7 | the write done as the note's author whoever taps; the CRM's error shown |
 | Quote draft | 16 | a missing price skipped instead of stopping; money stored as a float; any text accepted as a discount |
+| Independent checker | 62 | see `docs/AI_ASSISTANCE.md`, Task 14 |
+| Checker connected to quotes | 16 | the note never compared; a failed quote called validated; the database accepting an unchecked quote |
 | Live Zoho client | 11 | a production org accepted; any org id accepted; look-alike Zoho addresses accepted; a refused record counted as saved |
 
 Two breaks were not caught and both were examined: one did not actually change
@@ -159,6 +162,8 @@ Done at phone size with a free canned model answer:
   1 WAR-ARM-2Y, 1 SVC-SHIP, $2,000 discount) shows a grand total of
   $43,582.50, as in the pricing spec; a discount of `abc` and a quote by the
   owner are refused; the quote fits a 375 px screen with no sideways scrolling
+- that quote shows "Checked"; after a price was changed in a scratch catalog, a
+  new quote showed "Failed its check" and listed the eight wrong figures
 
 ## Live check against a real Zoho CRM test org
 
@@ -180,6 +185,6 @@ real phone, and automated browser tests.
 
 ```bash
 pip install -e ".[dev]"
-pytest                          # all 1,127 tests, offline
+pytest                          # all 1,317 tests, offline
 pytest tests/test_injection.py  # the hostile-input matrix only
 ```

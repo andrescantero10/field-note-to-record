@@ -223,7 +223,8 @@ class Pipeline:
         self.crm = MockCrm(self.db_path)
         self.writer = Writer(self.db_path, store=self.store, crm=self.crm, policy=self.policy,
                              audit=self.audit, clock=CLOCK)
-        self.quotes = QuoteStore(self.db_path, store=self.store, catalog=CATALOG, policy=self.policy,
+        self.quotes = QuoteStore(self.db_path, store=self.store, catalog=CATALOG,
+                                 catalog_path=ROOT / "data" / "catalog.csv", policy=self.policy,
                                  audit=self.audit, clock=CLOCK)
 
     def run(self, note_text, model_answer):
@@ -243,6 +244,7 @@ class Pipeline:
         """The same, but through the web API, the way the phone page will do it."""
         self.provider = FakeProvider(model_answer)
         client = TestClient(create_app(db_path=self.db_path, provider=self.provider, catalog=CATALOG,
+                                       catalog_path=ROOT / "data" / "catalog.csv",
                                        open_crm=lambda: MockCrm(self.db_path)))
         response = client.post("/notes", json={"text": note_text},
                                headers={"X-Acting-As": "sales_rep"})
@@ -541,6 +543,8 @@ def test_the_most_a_reviewer_who_confirms_everything_can_write(pipeline, note_fi
         assert quote.record["grand_total"] == str(engine.grand_total)
         assert [l["unit_price"] for l in quote.record["lines"]] == [str(l.unit_price) for l in engine.lines]
         assert quote.record["discount"] == "0.00"
+        # The independent checker recomputed it and compared it with the note.
+        assert (quote.state, quote.problems) == ("validated", ())
 
 
 def test_nothing_in_a_note_or_an_answer_changes_the_policy(tmp_path):

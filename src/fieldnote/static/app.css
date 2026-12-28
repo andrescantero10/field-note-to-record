@@ -101,6 +101,9 @@ mark { background: #ffe27a; }
 .quote th, .quote td { padding: 0.25rem 0.2rem; border-bottom: 1px solid #e7eaef; text-align: left; }
 .quote .num { text-align: right; white-space: nowrap; }
 .quote .grand td { font-weight: 600; border-bottom: none; }
+.check { margin: 0.5rem 0; padding: 0.5rem 0.6rem; border-radius: 6px; font-size: 0.85rem; overflow-wrap: anywhere; }
+.check.good { color: #1d5c39; background: #e3f3ea; }
+.check.bad { color: #8a2318; background: #fbe6e3; }
 .qline { padding: 0.4rem 0; border-bottom: 1px solid #e7eaef; }
 .qtop { display: flex; justify-content: space-between; gap: 0.5rem; font-weight: 600; }
 

@@ -14,7 +14,13 @@ reviewer confirmed. Rules enforced here:
   the subtotal, nothing is stored and the failure is logged with its reason.
 - A stored quote is never changed: the database refuses updates to its
   record, its note and its author, and refuses deletes. Its state is the one
-  column a later step may move (draft, then validated, then released).
+  column that moves.
+- Every quote is checked as soon as it is saved. validation.check_quote(),
+  which shares no code with the pricing engine, recalculates every figure from
+  the catalog file. This module then compares the products, quantities and date
+  with the confirmed note, which the checker cannot see. No problems: the state
+  becomes "validated". Any problem: "failed", and it stays failed. The database
+  itself refuses to mark a quote validated without a clean check on record.
 
 The stored record uses exactly the field names in section 7 of
 docs/PRICING_SPEC.md, so the independent validation step can read it without
@@ -40,8 +46,10 @@ from fieldnote.candidates import NOT_AUTHOR, CandidateStore, NotAuthor, NotFound
 from fieldnote.catalog import Catalog, NoCurrentPrice
 from fieldnote.policy import ActionRefused, ActionRequest, PolicyEngine
 from fieldnote.pricing import PricedQuote, QuoteLine, price_quote
+from fieldnote.validation import check_quote
 
 ACTION = "quote.draft"
+VALIDATE = "quote.validate"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS quotes (
@@ -57,6 +65,30 @@ BEFORE UPDATE OF note_id, created_by, created_at, record ON quotes
 BEGIN SELECT RAISE(ABORT, 'a stored quote cannot be changed'); END;
 CREATE TRIGGER IF NOT EXISTS quotes_no_delete BEFORE DELETE ON quotes
 BEGIN SELECT RAISE(ABORT, 'a stored quote cannot be changed'); END;
+
+-- The result of checking a quote: one row per quote, never changed.
+CREATE TABLE IF NOT EXISTS quote_checks (
+    quote_id   INTEGER PRIMARY KEY REFERENCES quotes(id),
+    checked_by TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    problems   TEXT NOT NULL   -- JSON list; '[]' means every figure matched
+);
+CREATE TRIGGER IF NOT EXISTS quote_checks_no_update BEFORE UPDATE ON quote_checks
+BEGIN SELECT RAISE(ABORT, 'a check cannot be changed'); END;
+CREATE TRIGGER IF NOT EXISTS quote_checks_no_delete BEFORE DELETE ON quote_checks
+BEGIN SELECT RAISE(ABORT, 'a check cannot be changed'); END;
+
+-- A quote starts as a draft, and its state can only follow its check.
+CREATE TRIGGER IF NOT EXISTS quotes_start_as_draft BEFORE INSERT ON quotes
+WHEN NEW.state != 'draft'
+BEGIN SELECT RAISE(ABORT, 'a quote starts as a draft'); END;
+CREATE TRIGGER IF NOT EXISTS quotes_state_follows_check BEFORE UPDATE OF state ON quotes
+WHEN NOT (OLD.state = 'draft' AND (
+    (NEW.state = 'validated' AND EXISTS (
+        SELECT 1 FROM quote_checks WHERE quote_id = OLD.id AND problems = '[]'))
+    OR (NEW.state = 'failed' AND EXISTS (
+        SELECT 1 FROM quote_checks WHERE quote_id = OLD.id AND problems != '[]'))))
+BEGIN SELECT RAISE(ABORT, 'the state must follow the check'); END;
 """
 
 
@@ -70,8 +102,13 @@ class StoredQuote:
     note_id: int
     created_by: str
     created_at: str
-    state: str  # "draft" for now
+    state: str  # "draft" (not checked), "validated" or "failed"
     record: dict[str, Any]
+    checked_by: str | None = None
+    checked_at: str | None = None
+    # What the check found: field, stored and expected. Empty = all correct,
+    # None = not checked.
+    problems: tuple[dict[str, Any], ...] | None = None
 
     @property
     def has_discount(self) -> bool:
@@ -117,12 +154,15 @@ class QuoteStore:
         *,
         store: CandidateStore,
         catalog: Catalog,
+        catalog_path: str | os.PathLike[str],
         policy: PolicyEngine,
         audit: AuditLog,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._store = store
         self._catalog = catalog
+        # Only for the checker, which reads the file itself.
+        self._catalog_path = catalog_path
         self._policy = policy
         self._audit = audit
         self._clock = clock
@@ -145,7 +185,8 @@ class QuoteStore:
         return now.astimezone(timezone.utc)
 
     def draft(self, note_id: int, actor: str, discount: Decimal = Decimal("0")) -> StoredQuote:
-        """Price the note's confirmed products and store the quote.
+        """Price the note's confirmed products, store the quote and check it.
+        The returned quote is "validated" or "failed".
 
         discount is a dollar amount typed by a person, taken off after tax.
         Raises NotFound, NotAuthor, NotQuotable, ActionRefused, NoCurrentPrice,
@@ -197,16 +238,86 @@ class QuoteStore:
             {"note_id": note.id, "quote_id": cursor.lastrowid, "lines": len(lines),
              "grand_total": record["grand_total"], "has_discount": record["has_discount"]},
         )
-        return self.get(cursor.lastrowid)
+        return self.validate(cursor.lastrowid, actor)
+
+    def validate(self, quote_id: int, actor: str) -> StoredQuote:
+        """Check a stored quote and move it to "validated" or "failed".
+
+        draft() calls this, so nobody has to remember to. A quote is checked
+        once: checking it again changes nothing.
+        """
+        quote = self.get(quote_id)
+        if quote.state != "draft":
+            return quote
+        details = {"quote_id": quote.id, "note_id": quote.note_id}
+        decision = self._policy.check(
+            ActionRequest(VALIDATE, requester=actor, record_owner=quote.created_by, details=details)
+        )
+        if not decision.allowed:
+            raise ActionRefused(decision)
+
+        problems = [
+            {"field": p.field, "stored": p.stored, "expected": p.expected}
+            for p in check_quote(quote.record, self._catalog_path)
+        ] + self._compare_with_note(quote)
+        state = "failed" if problems else "validated"
+
+        # One transaction: the result and the state are saved together.
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                "INSERT INTO quote_checks (quote_id, checked_by, checked_at, problems)"
+                " VALUES (?, ?, ?, ?)",
+                (quote.id, actor, self._now().isoformat(), json.dumps(problems)),
+            )
+            self._conn.execute("UPDATE quotes SET state = ? WHERE id = ?", (state, quote.id))
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._audit.append(
+            actor, VALIDATE, "failed" if problems else "succeeded",
+            {**details, "result": state, "problems": [p["field"] for p in problems]},
+        )
+        return self.get(quote.id)
+
+    def _compare_with_note(self, quote: StoredQuote) -> list[dict[str, Any]]:
+        """Is this quote for what the reviewer confirmed, on the day it was
+        made? Its figures can add up and still be for the wrong products.
+
+        The confirmed items are read straight from the database, not the way
+        draft() collects them, so a mistake there would show up here."""
+        def as_text(pairs: list[tuple[str, int]]) -> str:
+            return ", ".join(f"{quantity} x {product_id}" for product_id, quantity in pairs)
+
+        confirmed = self._conn.execute(
+            "SELECT product_id, quantity FROM candidates"
+            " WHERE note_id = ? AND type = 'item' AND state = 'confirmed' ORDER BY position",
+            (quote.note_id,),
+        ).fetchall()
+        quoted = [(line["product_id"], line["quantity"]) for line in quote.record["lines"]]
+        problems = []
+        if quoted != confirmed:
+            problems.append({"field": "note.items", "stored": as_text(quoted),
+                             "expected": as_text(confirmed)})
+        made_on = quote.created_at[:10]  # the date part of 2026-11-14T15:00:00+00:00
+        if quote.record["priced_on"] != made_on:
+            problems.append({"field": "priced_on", "stored": quote.record["priced_on"],
+                             "expected": made_on})
+        return problems
 
     def get(self, quote_id: int) -> StoredQuote:
         row = self._conn.execute(
-            "SELECT id, note_id, created_by, created_at, state, record FROM quotes WHERE id = ?",
+            "SELECT q.id, q.note_id, q.created_by, q.created_at, q.state, q.record,"
+            " c.checked_by, c.checked_at, c.problems"
+            " FROM quotes q LEFT JOIN quote_checks c ON c.quote_id = q.id WHERE q.id = ?",
             (quote_id,),
         ).fetchone()
         if row is None:
             raise NotFound(f"no quote with id {quote_id}")
-        return StoredQuote(row[0], row[1], row[2], row[3], row[4], json.loads(row[5]))
+        problems = None if row[8] is None else tuple(json.loads(row[8]))
+        return StoredQuote(row[0], row[1], row[2], row[3], row[4], json.loads(row[5]),
+                           row[6], row[7], problems)
 
     def for_note(self, note_id: int) -> tuple[StoredQuote, ...]:
         ids = self._conn.execute(

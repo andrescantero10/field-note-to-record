@@ -164,7 +164,8 @@ async function draftQuote() {
     say(answer.status === 422 ? "Type the discount as dollars, like 500 or 500.00." : answer.data.detail);
     return;
   }
-  say("Quote " + answer.data.id + " drafted.");
+  say("Quote " + answer.data.id
+      + (answer.data.state === "validated" ? " drafted and checked." : " failed its check. Do not use it."));
   await loadQuotes();
 }
 
@@ -181,12 +182,26 @@ function totalRow(label, value, className) {
   return tr;
 }
 
+// The result of the independent check, in words.
+function drawCheck(q) {
+  if (q.state === "failed") {
+    const box = make("div", "check bad", "Failed its check. Do not use this quote.");
+    for (const p of q.check.problems) {
+      box.append(make("div", "", p.field + ": quote says " + p.stored + ", should be " + p.expected));
+    }
+    return box;
+  }
+  if (q.check === null) return make("div", "check bad", "Not checked. Draft a new quote.");
+  return make("div", "check good", "Checked: every figure was recalculated separately and matches.");
+}
+
 function drawQuotes() {
   const box = byId("quotes");
   box.replaceChildren(...quotes.slice().reverse().map((q) => {
     const r = q.record;
     const card = make("div", "quote");
     card.append(make("div", "label", "Quote " + q.id + " (" + q.state + "), priced on " + r.priced_on));
+    card.append(drawCheck(q));
     // One block per line, stacked so it fits a phone without sideways scrolling.
     for (const line of r.lines) {
       const block = make("div", "qline");
@@ -204,7 +219,7 @@ function drawQuotes() {
     table.append(totalRow("Discount", "- " + money(r.discount)));
     table.append(totalRow("Grand total", money(r.grand_total), "grand"));
     card.append(table);
-    if (r.has_discount) {
+    if (r.has_discount && q.state === "validated") {
       card.append(make("div", "reason", "Has a discount: releasing it will need the owner's approval."));
     }
     return card;

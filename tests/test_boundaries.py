@@ -167,6 +167,12 @@ def test_the_crm_adapter_stands_alone():
     assert "api.py" not in CRM_USERS
 
 
+def test_the_pricing_engine_does_not_use_the_validator():
+    # The other direction of the same rule.
+    source = (SRC / "pricing.py").read_text(encoding="utf-8")
+    assert imported_own_modules(source) == {"catalog"}
+
+
 def test_the_validator_stands_alone():
     # Hard rule: it shares no code with the pricing engine, so that one mistake
     # cannot be made by both. It uses Python's standard library and nothing else.

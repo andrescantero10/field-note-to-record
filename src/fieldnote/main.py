@@ -32,10 +32,12 @@ def build_app(settings: Mapping[str, str], root: Path) -> FastAPI:
     db_path = settings.get("DATABASE_PATH") or root / DEFAULT_DATABASE
     if crm_mode(settings) == "live":
         get_crm(settings, db_path).close()
+    catalog_path = root / "data" / "catalog.csv"
     return create_app(
         db_path=db_path,
         provider=get_provider(settings),
-        catalog=Catalog.from_csv(root / "data" / "catalog.csv"),
+        catalog=Catalog.from_csv(catalog_path),
+        catalog_path=catalog_path,
         open_crm=lambda: get_crm(settings, db_path),
     )
 

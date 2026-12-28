@@ -12,7 +12,7 @@ request cannot get around them by coming through the web.
     POST /notes/{id}/extract            try the extraction again after it failed
     POST /notes/{id}/confirm-all        confirm what may be confirmed in bulk
     POST /notes/{id}/write              write the reviewed note to the CRM
-    POST /notes/{id}/quote              draft a quote from a written note
+    POST /notes/{id}/quote              draft a quote from a written note, and check it
     GET  /notes/{id}/quotes             the note's quotes
     POST /candidates/{id}/confirm
     POST /candidates/{id}/reject
@@ -178,6 +178,12 @@ def _quote_json(q: StoredQuote) -> dict[str, Any]:
         "created_at": q.created_at,
         "state": q.state,
         "record": q.record,
+        # The independent check; null if the quote was never checked.
+        "check": None if q.problems is None else {
+            "checked_by": q.checked_by,
+            "checked_at": q.checked_at,
+            "problems": list(q.problems),
+        },
     }
 
 
@@ -197,10 +203,14 @@ def create_app(
     db_path: str | os.PathLike[str],
     provider: ModelProvider,
     catalog: Catalog,
+    catalog_path: str | os.PathLike[str],
     table: Mapping[str, Rule] = POLICY_TABLE,
     open_crm: Callable[[], Any] | None = None,
 ) -> FastAPI:
     """Build the web app. Tests pass a temporary database and the fake provider.
+
+    catalog_path is the file catalog was loaded from. The independent quote
+    checker reads it again itself.
 
     open_crm returns a CRM client with a close() method; it is called once per
     write. Without it, the write route answers that writing is not set up.
@@ -335,14 +345,16 @@ def create_app(
     @app.post("/notes/{note_id}/quote", status_code=201)
     def draft_quote(note_id: NoteId, body: QuoteIn, actor: Actor) -> Any:
         with open_services() as s, QuoteStore(
-            db_path, store=s.store, catalog=catalog, policy=s.policy, audit=s.audit
+            db_path, store=s.store, catalog=catalog, catalog_path=catalog_path,
+            policy=s.policy, audit=s.audit
         ) as quotes:
             return _quote_json(quotes.draft(note_id, actor, Decimal(body.discount)))
 
     @app.get("/notes/{note_id}/quotes")
     def list_quotes(note_id: NoteId, actor: Actor) -> Any:
         with open_services() as s, QuoteStore(
-            db_path, store=s.store, catalog=catalog, policy=s.policy, audit=s.audit
+            db_path, store=s.store, catalog=catalog, catalog_path=catalog_path,
+            policy=s.policy, audit=s.audit
         ) as quotes:
             s.store.get_note(note_id)  # NotFound for an unknown note
             return {"quotes": [_quote_json(q) for q in quotes.for_note(note_id)]}

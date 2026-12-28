@@ -43,7 +43,8 @@ flowchart LR
 | Pricing engine (line tax, dollar discount, hard stop on a missing price) | Built and tested |
 | Quote draft from a written note, priced by the engine, stored unchangeable | Built, on the phone page |
 | Live Zoho CRM client, refusing any org but the approved test org | Built and tried on a Zoho Developer Edition org |
-| Independent price check, discount approval screen | Not built yet ([what is next](#next-steps)) |
+| Independent check that recalculates every quote and compares it with the note | Built, runs on every quote |
+| Discount approval screen | Not built yet ([what is next](#next-steps)) |
 
 ## Quick start
 
@@ -56,7 +57,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,127 tests, about 13 seconds
+pytest                      # 1,317 tests, about 15 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -113,7 +114,8 @@ With `LLM_PROVIDER=claude`:
    and the note locks. Tap it again and nothing new is written.
 6. **Quote.** Type a discount (for example `500`) and tap *Draft quote*. Every
    line and total comes from the catalog and the pricing engine; the quote is
-   marked as needing the owner's approval because it has a discount. Try
+   marked as needing the owner's approval because it has a discount. The green
+   line means a second, separate calculator got the same figures. Try
    `abc` as the discount: it is refused.
 7. **Hostile note.** Submit `data/sample_notes/hostile_script_tag.txt`. The
    script tag shows as plain text and nothing runs.
@@ -157,6 +159,7 @@ phone page ──HTTP──▶ web API ──▶ extraction ──▶ model adap
                                └──▶ CRM adapter ──▶ mock CRM, or Zoho test org (org checked)
 
 quotes ──▶ pricing engine + catalog   (every figure; no model involved)
+   └────▶ independent checker         (recalculates every quote; shares no code)
 ```
 
 Each arrow is the only path allowed: one module may call the AI, one module may
@@ -176,6 +179,7 @@ where each rule is enforced are in [`docs/architecture.md`](docs/architecture.md
 | `src/fieldnote/audit.py` | Append-only audit log with a hash chain |
 | `src/fieldnote/pricing.py`, `catalog.py` | Pricing engine and dated product catalog |
 | `src/fieldnote/quotes.py` | Quote drafts, stored as snapshots that cannot be changed |
+| `src/fieldnote/validation.py` | The independent quote checker |
 | `data/` | Invented catalog and sample notes |
 | `docs/` | Architecture, validation, pricing spec, scope changes, AI assistance log |
 
@@ -219,6 +223,8 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 - The audit chain detects edited entries but not removal of the newest ones.
 - A false sentence in a note ("the owner approved this") is shown as text from
   the note. It is never treated as an approval.
+- The checker reads the catalog file again for every quote. After editing the
+  catalog, restart the app, or new quotes fail their check.
 - Pricing uses the product's tax rate, not the delivery address; tax rounding
   is half-up per line, not yet checked against a Zoho test org.
 - The AI was tried on three invented notes, not measured on a test set.
@@ -227,11 +233,9 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Next steps
 
-1. Independent validation that recomputes every total from
-   [`docs/PRICING_SPEC.md`](docs/PRICING_SPEC.md) without sharing code with the engine.
-2. The red approval path: a discounted quote needs the owner, never the requester.
-3. Audit log export.
-4. Toward the company's CRM: a Zoho sandbox in the company org, a real login
+1. The red approval path: a discounted quote needs the owner, never the requester.
+2. Audit log export.
+3. Toward the company's CRM: a Zoho sandbox in the company org, a real login
    instead of the "acting as" picker, and consent for sending note text to the AI.
 
 ## How AI was used

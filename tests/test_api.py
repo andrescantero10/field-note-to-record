@@ -37,7 +37,8 @@ from fieldnote.policy_table import POLICY_TABLE
 from fieldnote.pricing import QuoteLine, price_quote
 
 ROOT = Path(__file__).resolve().parent.parent
-CATALOG = Catalog.from_csv(ROOT / "data" / "catalog.csv")
+CATALOG_PATH = ROOT / "data" / "catalog.csv"
+CATALOG = Catalog.from_csv(CATALOG_PATH)
 
 REP = {"X-Acting-As": "sales_rep"}
 OWNER = {"X-Acting-As": "owner"}
@@ -76,10 +77,11 @@ def provider():
     return FakeProvider(ANSWER)
 
 
-def make_client(db_path, provider, table=POLICY_TABLE, open_crm="mock"):
+def make_client(db_path, provider, table=POLICY_TABLE, open_crm="mock", catalog_path=CATALOG_PATH):
     if open_crm == "mock":
         open_crm = lambda: MockCrm(db_path)  # the pretend CRM, in the same database
-    return TestClient(create_app(db_path=db_path, provider=provider, catalog=CATALOG, table=table,
+    return TestClient(create_app(db_path=db_path, provider=provider, catalog=CATALOG,
+                                 catalog_path=catalog_path, table=table,
                                  open_crm=open_crm))
 
 
@@ -691,7 +693,8 @@ def test_requests_take_turns(db_path):
         inside["now"] -= 1
         return ANSWER
 
-    app = create_app(db_path=db_path, provider=FakeProvider(slow), catalog=CATALOG)
+    app = create_app(db_path=db_path, provider=FakeProvider(slow), catalog=CATALOG,
+                     catalog_path=CATALOG_PATH)
     start = threading.Barrier(2)
     statuses = []
 
@@ -913,7 +916,7 @@ def test_a_written_note_gets_a_quote_priced_by_the_engine(client, saved, db_path
 
     assert response.status_code == 201
     quote = response.json()
-    assert (quote["note_id"], quote["created_by"], quote["state"]) == (1, "sales_rep", "draft")
+    assert (quote["note_id"], quote["created_by"], quote["state"]) == (1, "sales_rep", "validated")
     today = datetime.now(timezone.utc).date()
     engine = price_quote(CATALOG, [QuoteLine("ARM-6KG", 2), QuoteLine("GRIP-2F-85", 1)], today,
                          Decimal("500.00"))
@@ -922,7 +925,12 @@ def test_a_written_note_gets_a_quote_priced_by_the_engine(client, saved, db_path
         (l.product_id, l.quantity, str(l.line_total)) for l in engine.lines]
     assert (record["subtotal"], record["discount"], record["grand_total"], record["has_discount"]) == (
         str(engine.subtotal), "500.00", str(engine.grand_total), True)
-    assert audit_log(db_path)[-1] == ("sales_rep", "quote.draft", "succeeded")
+    assert audit_log(db_path)[-3:] == [
+        ("sales_rep", "quote.draft", "succeeded"),
+        ("sales_rep", "quote.validate", "allowed"),
+        ("sales_rep", "quote.validate", "succeeded"),
+    ]
+    assert quote["check"]["problems"] == [] and quote["check"]["checked_by"] == "sales_rep"
 
 
 def test_the_note_lists_its_quotes_for_either_user(client, saved):
@@ -1006,3 +1014,23 @@ def test_a_product_with_no_current_price_stops_the_quote(db_path):
     detail = response.json()["detail"]
     assert "VIS-3D" in detail and "not yet effective" in detail and "no quote was made" in detail
     assert client.get("/notes/1/quotes", headers=REP).json() == {"quotes": []}
+
+
+def test_a_quote_that_fails_its_check_says_so(db_path, provider, tmp_path):
+    # The checker reads a catalog file whose price has changed since startup.
+    changed = tmp_path / "changed.csv"
+    changed.write_text(CATALOG_PATH.read_text(encoding="utf-8").replace("18450.00", "18000.00"),
+                       encoding="utf-8")
+    client = make_client(db_path, provider, catalog_path=changed)
+    client.post("/notes", json={"text": NOTE}, headers=REP)
+    written_note(client)
+
+    response = client.post("/notes/1/quote", json={"discount": "0"}, headers=REP)
+
+    assert response.status_code == 201  # the quote was saved, as a record of the failure
+    quote = response.json()
+    assert quote["state"] == "failed"
+    assert {"field": "lines[0].unit_price", "stored": "18450.00",
+            "expected": "18000.00"} in quote["check"]["problems"]
+    assert client.get("/notes/1/quotes", headers=REP).json() == {"quotes": [quote]}
+    assert audit_log(db_path)[-1] == ("sales_rep", "quote.validate", "failed")

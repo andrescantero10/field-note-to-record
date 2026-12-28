@@ -5,18 +5,20 @@ The notes go through the real flow (extraction, review, write to the mock CRM),
 so a quote is only ever made from what a person confirmed.
 """
 
+import dataclasses
 import json
 import sqlite3
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from fieldnote.audit import AuditLog
 from fieldnote.candidates import CandidateStore, NotAuthor, NotFound
+from fieldnote import quotes as quotes_module
 from fieldnote.catalog import Catalog, NoCurrentPrice
 from fieldnote.crm import MockCrm
 from fieldnote.extraction import check_model_output
@@ -24,10 +26,12 @@ from fieldnote.policy import ActionRefused, PolicyEngine
 from fieldnote.policy_table import POLICY_TABLE
 from fieldnote.pricing import QuoteLine, price_quote
 from fieldnote.quotes import NotQuotable, QuoteStore
+from fieldnote.validation import check_quote
 from fieldnote.writer import Writer
 
 ROOT = Path(__file__).resolve().parent.parent
-CATALOG = Catalog.from_csv(ROOT / "data" / "catalog.csv")
+CATALOG_PATH = ROOT / "data" / "catalog.csv"
+CATALOG = Catalog.from_csv(CATALOG_PATH)
 QUOTE_DAY = date(2026, 11, 14)  # the date the spec's worked examples use
 CLOCK = lambda: datetime(2026, 11, 14, 15, 0, tzinfo=timezone.utc)
 REP = "sales_rep"
@@ -69,7 +73,7 @@ LINE_FIELDS = {"product_id", "name", "quantity", "unit_price", "tax_rate",
 class App:
     """The real modules on one temporary database."""
 
-    def __init__(self, db_path, table=POLICY_TABLE):
+    def __init__(self, db_path, table=POLICY_TABLE, catalog_path=CATALOG_PATH):
         self.db_path = db_path
         self.audit = AuditLog(db_path, clock=CLOCK)
         self.policy = PolicyEngine(self.audit, table)
@@ -78,7 +82,8 @@ class App:
         self.crm = MockCrm(db_path)
         self.writer = Writer(db_path, store=self.store, crm=self.crm, policy=self.policy,
                              audit=self.audit, clock=CLOCK)
-        self.quotes = QuoteStore(db_path, store=self.store, catalog=CATALOG, policy=self.policy,
+        self.quotes = QuoteStore(db_path, store=self.store, catalog=CATALOG,
+                                 catalog_path=catalog_path, policy=self.policy,
                                  audit=self.audit, clock=CLOCK)
 
     def note(self, items=EXAMPLE_A_ITEMS, text=NOTE, author=REP, write=True):
@@ -140,7 +145,7 @@ def test_a_written_note_is_priced_like_worked_example_a(app):
             record["discount"], record["grand_total"]) == (
         "42950.00", "2632.50", "45582.50", "2000.00", "43582.50")
     assert record["has_discount"] is True
-    assert (quote.note_id, quote.created_by, quote.state) == (note_id, REP, "draft")
+    assert (quote.note_id, quote.created_by, quote.state) == (note_id, REP, "validated")
     assert quote.created_at == "2026-11-14T15:00:00+00:00"
 
 
@@ -345,3 +350,206 @@ def test_any_quote_is_stored_exactly_as_the_engine_priced_it(tmp_path_factory, p
         assert sum(Decimal(l["line_total"]) for l in quote.record["lines"]) == Decimal(quote.record["subtotal"])
     finally:
         app.close()
+
+
+# --- Every quote is recalculated by the independent checker -------------------------------------
+#
+# To show that a wrong quote is caught, these tests replace the pricing engine
+# with one that makes a mistake.
+
+A_CENT = Decimal("0.01")
+
+
+def wrong_total(catalog, lines, on_date, discount):
+    priced = price_quote(catalog, lines, on_date, discount)
+    return dataclasses.replace(priced, grand_total=priced.grand_total + A_CENT)
+
+
+def drops_a_product(catalog, lines, on_date, discount):
+    return price_quote(catalog, lines[:-1], on_date, discount)
+
+
+def changes_a_quantity(catalog, lines, on_date, discount):
+    changed = [QuoteLine(lines[0].product_id, lines[0].quantity + 1), *lines[1:]]
+    return price_quote(catalog, changed, on_date, discount)
+
+
+def swaps_two_products(catalog, lines, on_date, discount):
+    return price_quote(catalog, [lines[1], lines[0], *lines[2:]], on_date, discount)
+
+
+def uses_yesterdays_date(catalog, lines, on_date, discount):
+    return price_quote(catalog, lines, on_date - timedelta(days=1), discount)
+
+
+def test_a_correct_quote_is_validated_and_logged(app):
+    note_id = app.note()
+
+    quote = app.quotes.draft(note_id, REP)
+
+    assert (quote.state, quote.problems) == ("validated", ())
+    assert (quote.checked_by, quote.checked_at) == (REP, "2026-11-14T15:00:00+00:00")
+    assert app.quotes.get(quote.id) == quote
+    log = app.log("quote.validate")
+    assert [(actor, outcome) for actor, outcome, _ in log] == [(REP, "allowed"), (REP, "succeeded")]
+    assert log[0][2]["tier"] == "green"
+    assert log[1][2] == {"quote_id": quote.id, "note_id": note_id, "result": "validated", "problems": []}
+
+
+@pytest.mark.parametrize("broken_engine, field", [
+    (wrong_total, "grand_total"),
+    # The figures of the next four add up, so only comparing the quote with
+    # the confirmed note can catch them.
+    (drops_a_product, "note.items"),
+    (changes_a_quantity, "note.items"),
+    (swaps_two_products, "note.items"),
+    (uses_yesterdays_date, "priced_on"),
+])
+def test_a_wrong_quote_fails_its_check(app, monkeypatch, broken_engine, field):
+    note_id = app.note()
+    monkeypatch.setattr(quotes_module, "price_quote", broken_engine)
+
+    quote = app.quotes.draft(note_id, REP)
+
+    assert quote.state == "failed"
+    assert [p["field"] for p in quote.problems] == [field]
+    assert app.quotes.get(quote.id) == quote  # kept as a record, with its problems
+    actor, outcome, details = app.log("quote.validate")[-1]
+    assert (actor, outcome) == (REP, "failed")
+    assert details == {"quote_id": quote.id, "note_id": note_id, "result": "failed", "problems": [field]}
+
+
+def test_a_problem_says_what_was_stored_and_what_was_expected(app, monkeypatch):
+    note_id = app.note()
+    monkeypatch.setattr(quotes_module, "price_quote", wrong_total)
+    assert app.quotes.draft(note_id, REP).problems == (
+        {"field": "grand_total", "stored": "45582.51", "expected": "45582.50"},)
+
+    monkeypatch.setattr(quotes_module, "price_quote", changes_a_quantity)
+    assert app.quotes.draft(note_id, REP).problems == (
+        {"field": "note.items", "stored": "3 x ARM-6KG, 1 x WAR-ARM-2Y, 1 x SVC-SHIP",
+         "expected": "2 x ARM-6KG, 1 x WAR-ARM-2Y, 1 x SVC-SHIP"},)
+
+
+def test_the_checker_reads_the_catalog_file_itself(tmp_path):
+    # The engine priced from the catalog loaded at startup. If the file says
+    # something else by now, the two disagree and the quote fails.
+    changed = tmp_path / "catalog.csv"
+    changed.write_text(CATALOG_PATH.read_text(encoding="utf-8").replace("18450.00", "18000.00"),
+                       encoding="utf-8")
+    app = App(tmp_path / "app.db", catalog_path=changed)
+    try:
+        quote = app.quotes.draft(app.note(), REP)
+        assert quote.state == "failed"
+        assert {"field": "lines[0].unit_price", "stored": "18450.00", "expected": "18000.00"} in quote.problems
+    finally:
+        app.close()
+
+
+def test_a_missing_catalog_file_fails_the_quote_instead_of_passing_it(tmp_path):
+    app = App(tmp_path / "app.db", catalog_path=tmp_path / "nowhere.csv")
+    try:
+        quote = app.quotes.draft(app.note(), REP)
+        assert quote.state == "failed" and quote.problems[0]["field"] == "catalog"
+    finally:
+        app.close()
+
+
+def test_a_failed_quote_does_not_stop_a_new_one(app, monkeypatch):
+    note_id = app.note()
+    with monkeypatch.context() as m:
+        m.setattr(quotes_module, "price_quote", wrong_total)
+        failed = app.quotes.draft(note_id, REP)
+    good = app.quotes.draft(note_id, REP)
+    assert [(q.id, q.state) for q in app.quotes.for_note(note_id)] == [
+        (failed.id, "failed"), (good.id, "validated")]
+
+
+def test_checking_again_changes_nothing(app):
+    quote = app.quotes.draft(app.note(), REP)
+    before = len(app.audit.events())
+    assert app.quotes.validate(quote.id, REP) == quote
+    assert len(app.audit.events()) == before
+    with pytest.raises(NotFound):
+        app.quotes.validate(999, REP)
+
+
+def test_a_policy_refusal_leaves_the_quote_unchecked(tmp_path):
+    table = {k: v for k, v in POLICY_TABLE.items() if k != "quote.validate"}
+    app = App(tmp_path / "app.db", table)
+    try:
+        note_id = app.note()
+        with pytest.raises(ActionRefused):
+            app.quotes.draft(note_id, REP)
+        (quote,) = app.quotes.for_note(note_id)
+        assert (quote.state, quote.checked_by, quote.problems) == ("draft", None, None)
+        assert [outcome for _, outcome, _ in app.log("quote.validate")] == ["refused"]
+    finally:
+        app.close()
+
+
+def unchecked_quote(app):
+    """A quote saved but not checked, written straight into the database."""
+    checked = app.quotes.draft(app.note(), REP)
+    conn = sqlite3.connect(app.db_path)
+    with conn:
+        new_id = conn.execute(
+            "INSERT INTO quotes (note_id, created_by, created_at, state, record)"
+            " SELECT note_id, created_by, created_at, 'draft', record FROM quotes WHERE id = ?",
+            (checked.id,)).lastrowid
+    conn.close()
+    return new_id
+
+
+def refused_by_database(app, sql, *values):
+    conn = sqlite3.connect(app.db_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            with conn:
+                conn.execute(sql, values)
+    finally:
+        conn.close()
+
+
+def test_the_database_refuses_to_mark_an_unchecked_quote_validated(app):
+    quote_id = unchecked_quote(app)
+    refused_by_database(app, "UPDATE quotes SET state = 'validated' WHERE id = ?", quote_id)
+    refused_by_database(app, "INSERT INTO quotes (note_id, created_by, created_at, state, record)"
+                             " SELECT note_id, created_by, created_at, 'validated', record"
+                             " FROM quotes WHERE id = ?", quote_id)
+    assert app.quotes.get(quote_id).state == "draft"
+    assert app.quotes.validate(quote_id, REP).state == "validated"  # the real check still works
+
+
+def test_the_database_never_lets_a_failed_quote_become_validated(app, monkeypatch):
+    note_id = app.note()
+    monkeypatch.setattr(quotes_module, "price_quote", wrong_total)
+    quote = app.quotes.draft(note_id, REP)
+
+    for state in ("validated", "draft"):
+        refused_by_database(app, "UPDATE quotes SET state = ? WHERE id = ?", state, quote.id)
+    refused_by_database(app, "UPDATE quote_checks SET problems = '[]' WHERE quote_id = ?", quote.id)
+    refused_by_database(app, "DELETE FROM quote_checks WHERE quote_id = ?", quote.id)
+    assert app.quotes.get(quote.id) == quote
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    st.lists(st.tuples(st.sampled_from(sorted(CATALOG.product_names())), st.integers(1, 40)),
+             min_size=1, max_size=5),
+    st.dates(date(2026, 1, 1), date(2027, 12, 31)),
+    st.sampled_from(["0", "0.01", "12.34", "500"]),
+    st.sampled_from(["total_before_tax", "total_tax", "subtotal", "grand_total"]),
+)
+# 6 x 1,875.50 is taxed 731.445: an exact half cent, where a wrong rounding rule
+# shows. Random picks rarely land on one, so this case always runs.
+@example([("GRIP-VAC-4", 6)], date(2026, 11, 14), "0", "total_tax")
+def test_the_engine_and_the_checker_agree_and_a_cent_is_always_noticed(picks, day, discount, field):
+    try:
+        priced = price_quote(CATALOG, [QuoteLine(*pick) for pick in picks], day, Decimal(discount))
+    except (NoCurrentPrice, ValueError):
+        return  # no quote was made, so there is nothing to check
+    record = quotes_module._record(priced)
+    assert check_quote(record, CATALOG_PATH) == []
+    record[field] = str(Decimal(record[field]) + A_CENT)
+    assert [p.field for p in check_quote(record, CATALOG_PATH)] == [field]

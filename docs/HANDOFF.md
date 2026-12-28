@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1127 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1317 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -49,7 +49,9 @@ trusting this section.
 | `bcbb907` | Repo docs: README, `docs/architecture.md`, `docs/VALIDATION.md`, CONTRIBUTING, CI |
 | `5d9d0cf` | Task 13a: `quotes.py` |
 | `038f7b6` | Task 13b: quote routes and page area |
-| "Add live Zoho client" (see `git log`) | Task 10b: `ZohoCrm`, `scripts/zoho_connect.py` |
+| `860fcb5` | Task 10b: `ZohoCrm`, `scripts/zoho_connect.py` |
+| `0e3e1eb` | Task 14: `validation.py` (independent checker, fresh session) |
+| "Check every quote" (see `git log`) | Task 14b: the checker connected to `quotes.py` and the page |
 
 Each built task has an "As built" block under its heading in section 7. Read
 the block before touching that module; it lists what later tasks depend on.
@@ -58,7 +60,7 @@ the block before touching that module; it lists what later tasks depend on.
 Claude, checked against the note, stored as candidates, and confirmed, rejected
 or edited one at a time, with every step in the audit log. All of that can be
 done from the phone page (`static/`), which talks to the web API (`api.py`).
-Pricing works on its own. Nothing connects a confirmed deal to pricing yet.
+A written note can be quoted there too, and every quote is checked at once.
 
 From the phone page, a fully reviewed note can be written to the mock CRM with
 the "Write to CRM" button, and is then locked.
@@ -86,21 +88,15 @@ and make a paid call.
 
 ### Start here next
 
-**Final submission (due 2026-12-06).** The developer read the course's Final
-Project instructions and grading criteria with the AI on 2026-12-05: grading is
-mostly the updated Solution Design Report (PDF, the A2 report's sections plus
-implementation process, validation evidence and how the system works) and the
-GitHub repo. The repo docs were written that day: `README.md` (rewritten),
-`docs/architecture.md`, `docs/VALIDATION.md` (requirement traceability to the
-report's FR/NFR IDs), `CONTRIBUTING.md`, and a GitHub Actions test run. **Keep
-`docs/VALIDATION.md` and the README status table current with every task**:
-test counts, requirement status, and the "Next steps" list. The report's
-editable copy is a Markdown file on the developer's computer (outside the
-repo); it names the real company, so nothing from it goes into the repo.
+**Next: Task 15 (the owner approves or refuses a discounted quote).** Tasks 1
+to 14 are done; see the "As built" blocks in section 7, Task 14 included. Then
+Task 16 (audit export) and Task 18 (demo script).
 
-**Next: the Solution Design Report (due 2026-12-06), then Task 14
-(validation, fresh session) and Task 15 (red approval).** Tasks 10b, 11 and 13
-are done; see their "As built" blocks in section 7.
+The course submission is done: the Final Project report was submitted on
+2026-12-05. The project continues toward real use at the company. The report
+is outside the repo and names the company, so nothing from it goes in here.
+**Keep `docs/VALIDATION.md` and the README status table current with every
+task**: test counts, requirement status, and the "Next steps" list.
 
 Follow the usual workflow: short plan, wait for "go".
 
@@ -912,6 +908,29 @@ After that session is done, any later session may add a comparison test: for
 many random quotes, the engine and the validator must agree, and a quote with one
 changed figure must be rejected. That test imports both modules, which is fine
 for a test. The modules themselves still share nothing.
+
+**As built, 14 and 14b, 2026-12-28.** `src/fieldnote/validation.py` (own
+session), then `QuoteStore.validate()` here.
+- `check_quote(record, catalog_path) -> list[Problem(field, stored, expected)]`.
+  `QuoteStore` and `create_app` take a `catalog_path` next to the `catalog`.
+- `draft()` stores the quote and calls `validate()`, so it returns a quote that
+  is already `validated` or `failed`. Policy action: `quote.validate` (green).
+  A policy refusal leaves the quote as an unchecked `draft`.
+- `_compare_with_note()` covers what the checker cannot see: products,
+  quantities and order against the confirmed candidates (read with its own SQL
+  on purpose, not with `draft()`'s code), and `priced_on` against the day the
+  quote was made.
+- Table `quote_checks`: one unchangeable row per quote. Trigger
+  `quotes_state_follows_check` allows only draft to validated (check clean) and
+  draft to failed. **Task 15 must allow more moves (validated to released, and
+  so on). Triggers are created with IF NOT EXISTS, so an existing database keeps
+  the old one: drop it by name and create the new rule under a new name.**
+- Release only from `validated`. A `failed` quote never moves; the way forward
+  is a new draft. Quotes saved before this task stay `draft`, with `check: null`.
+- The engine uses the catalog loaded at startup and the checker reads the file,
+  so editing the catalog without a restart makes new quotes fail. That is the
+  safe outcome, and it is in the README.
+- A test compares engine and checker on random products, dates and discounts.
 
 #### Task 15: red approval path
 

@@ -32,7 +32,8 @@ SOURCES = {"index.html": HTML, "app.js": SCRIPT, "app.css": STYLE}
 
 @pytest.fixture
 def client(tmp_path):
-    return TestClient(create_app(db_path=tmp_path / "app.db", provider=FakeProvider(), catalog=CATALOG))
+    return TestClient(create_app(db_path=tmp_path / "app.db", provider=FakeProvider(), catalog=CATALOG,
+                                 catalog_path=ROOT / "data" / "catalog.csv"))
 
 
 # --- Serving the page ------------------------------------------------------------
