@@ -98,6 +98,8 @@ A priced quote carries these fields:
 | `total_before_tax`, `total_tax`, `subtotal`, `discount`, `grand_total` | As in sections 5 and 6 |
 | `has_discount` | True when `discount` is above 0.00 |
 
+`name` is the name in the catalog row used for the price.
+
 When a quote is stored (`src/fieldnote/quotes.py`), the record is JSON with
 exactly these field names. Dates are written as `YYYY-MM-DD`. Every money
 value and the tax rate are written as text with exactly two decimals (for

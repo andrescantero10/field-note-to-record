@@ -5,11 +5,12 @@ every file in src/fieldnote/ and fails if a file imports a model SDK or a
 network library it is not allowed to. It reads the code as text (with Python's
 ast module) and never runs it.
 
-Later tasks extend ALLOWED: the Zoho module will be allowed an HTTP client,
-and the validation module will be forbidden from importing pricing or catalog.
+The other rules checked here the same way: who may use the CRM adapter, and
+that the validation module shares no code with the rest of the project.
 """
 
 import ast
+import sys
 from pathlib import Path
 
 import pytest
@@ -164,3 +165,11 @@ def test_the_crm_adapter_stands_alone():
     assert imported_own_modules(source) == set()
     assert imported_modules(source) & RESTRICTED == {"httpx2"}
     assert "api.py" not in CRM_USERS
+
+
+def test_the_validator_stands_alone():
+    # Hard rule: it shares no code with the pricing engine, so that one mistake
+    # cannot be made by both. It uses Python's standard library and nothing else.
+    source = (SRC / "validation.py").read_text(encoding="utf-8")
+    assert imported_own_modules(source) == set()
+    assert imported_modules(source) <= sys.stdlib_module_names
