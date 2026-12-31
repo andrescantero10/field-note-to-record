@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1538 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1631 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -89,7 +89,7 @@ and make a paid call.
 
 ### Start here next
 
-**Next: CRM fit 3b (the contact).** The company reorganized its
+**Next: CRM fit 3c (the deal's owner).** The company reorganized its
 CRM in December 2026, so the app is being fitted to it before Task 15b. Read
 `private/CRM_CHANGES_2026-12-31.md` first: it has the conflicts, the design and
 the open questions for the owner. Order, one task each, each with its own plan:
@@ -101,9 +101,8 @@ the open questions for the owner. Order, one task each, each with its own plan:
 3. Split in four:
    - 3a. Done 2026-12-31: find the customer, a person picks (see "As built, CRM
      fit 3a").
-   - 3b. The same for the contact. Never overwrite a filled field; copy the
-     contact's lead source to the deal. Until this is built, a known email still
-     overwrites the contact, so do not try live before it.
+   - 3b. Done 2026-12-31: the same for the contact, never overwriting a filled
+     field (see "As built, CRM fit 3b").
    - 3c. The deal's owner is the salesperson who wrote the note. Needs a
      permission to read users.
    - 3d. Ask that person for the billing and shipping addresses, only the parts
@@ -709,7 +708,7 @@ Add `fastapi`, `uvicorn` and `httpx` (needed by the test client) in this task.
   token or the secret; network errors are raised `from None`.
 - Records: Accounts `Account_Name`; Contacts `First_Name`/`Last_Name` (split
   on the last space), `Email`, `Phone`, `Account_Name` lookup, upsert on
-  `Email` when there is one; Deals `Deal_Name`, `Stage: "Qualification"` (changed, see CRM fit 1 below),
+  `Email` when there is one (changed, see CRM fit 3b below); Deals `Deal_Name`, `Stage: "Qualification"` (changed, see CRM fit 1 below),
   `Account_Name` and `Contact_Name` lookups; Tasks `Subject`, `Due_Date`,
   `What_Id` + `$se_module: "Deals"`, `Who_Id`. Update by id is `PUT`. All
   were accepted live.
@@ -722,6 +721,33 @@ Add `fastapi`, `uvicorn` and `httpx` (needed by the test client) in this task.
   anything real. Failed tries left unused refresh tokens in his Zoho account.
 - Next for real company use: a Zoho sandbox in the company org (owner's
   decision), a real login, consent for sending notes to the model.
+
+**As built, CRM fit 3b (find the contact), 2026-12-31.**
+- `find_contacts(text, email, account_id)` in `crm.py`, on both clients: reads
+  only, up to ten `ContactMatch`. Order: same email, then people at the picked
+  customer, then the most shared words. Zoho gets one search per word on
+  `First_Name` and one on `Last_Name` (its documentation shows no "or"), plus one
+  `email=` search when the text looks like an email.
+- `save_contact` is a plain create, no longer an upsert. Zoho refuses a known
+  email (`DUPLICATE_DATA`), which becomes `DuplicateContact`; the API answers 409
+  and says to find and pick that person. `existing_id` is only for a contact this
+  app created.
+- `fill_contact(id, email, phone)`: reads the contact again, sends only what is
+  empty, returns what it filled in and the lead source. A field missing from
+  Zoho's answer is an error, never "empty": it could be hidden from this user.
+- `CandidateStore.choose_contact(note_id, actor, crm_id)`: like `choose_account`,
+  after the customer. The pick is tied to the confirmed name, the confirmed
+  email and the customer; changing one undoes it, changing the phone does not.
+  "New" is refused if someone found has the same email.
+- `Deal.lead_source` is sent only when a deal is created and is left out of the
+  fingerprint, so it never causes an update.
+- Results: `existing contact`, or `existing contact, filled in email and phone`.
+  The values themselves are not in the audit log.
+- Routes: `POST /notes/{id}/contacts/search` and `POST /notes/{id}/contact`.
+- Page: `drawContact()` in `app.js`; `compared()` writes the "will be added" and
+  "is different" lines.
+- The scopes did not change. Not tried live. Open question for the owner: which
+  lead source a new contact from a visit should get.
 
 **As built, CRM fit 3a (find the customer), 2026-12-31.**
 - `find_accounts(text)` in `crm.py`, on both clients: reads only, returns up to

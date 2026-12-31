@@ -86,10 +86,15 @@ sequenceDiagram
     W->>CRM: search by name (reads only)
     Rep->>API: POST /notes/{id}/account (one of those found, or "new")
     API->>Store: save the pick (crm.choose_account, green)
+    Rep->>API: POST /notes/{id}/contacts/search ("Find contact")
+    API->>W: look for the contact
+    W->>CRM: policy check (crm.search), then search by email and name
+    Rep->>API: POST /notes/{id}/contact (one of those found, or "new")
+    API->>Store: save the pick (crm.choose_contact, green)
     Rep->>API: POST /notes/{id}/write ("Write to CRM")
     API->>W: write this note, as this user
-    W->>W: refuse if anything is pending or no customer is picked
-    Note over W: an existing customer is linked, never sent
+    W->>W: refuse if anything is pending or the customer or contact is not picked
+    Note over W: an existing customer is linked, never sent;<br/>an existing contact only gets an empty email or phone filled in
     loop account, contact, deal, task
         W->>W: policy check (crm.upsert, yellow: author only)
         W->>CRM: save once; remember the CRM id
@@ -105,7 +110,7 @@ model returns can change it (FR-39). An action type missing from the table is re
 
 | Color | Meaning | Action types |
 |---|---|---|
-| Green | Runs and is logged | `note.submit`, `extraction.run`, `candidate.edit`, `candidate.reject`, `candidate.confirm`, `crm.search`, `crm.choose_account`, `quote.draft`, `quote.validate`, `quote.request_approval`, `audit.export` |
+| Green | Runs and is logged | `note.submit`, `extraction.run`, `candidate.edit`, `candidate.reject`, `candidate.confirm`, `crm.search`, `crm.choose_account`, `crm.choose_contact`, `quote.draft`, `quote.validate`, `quote.request_approval`, `audit.export` |
 | Yellow | The owner of the record must be the one confirming | `crm.upsert`, `quote.release` |
 | Red | A different, named person must approve; self-approval is refused and logged (FR-37) | `quote.release_discounted`, `quote.decline_discounted` (approver: owner) |
 
@@ -164,6 +169,8 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | `candidates` | Each suggestion: original value, span, confidence, current value, state | Triggers block changing the original or any row of a locked note |
 | `account_searches` | What the last customer search of each note found | Replaced by the next search; a pick must be one of these |
 | `account_choices` | The customer picked for each note, and by whom | Triggers block any change once the note is locked |
+| `contact_searches` | Who the last contact search of each note found | Replaced by the next search; a pick must be one of these |
+| `contact_choices` | The contact picked for each note, and by whom | Triggers block any change once the note is locked |
 | `note_locks` | Which notes are written and frozen | Triggers block removing a lock |
 | `crm_links` | Which CRM record each note produced | One row per note and record kind, so nothing is written twice |
 | `mock_crm_records` | The pretend CRM | One contact per email, enforced by a unique index |

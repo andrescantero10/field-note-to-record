@@ -20,6 +20,7 @@ from fieldnote import main
 from fieldnote.api import (
     BAD_REQUEST_SHAPE,
     CRM_FAILED,
+    CONTACT_EXISTS,
     CRM_NOT_SET_UP,
     CRM_SEARCH_FAILED,
     EXTRACTION_FAILED,
@@ -30,7 +31,7 @@ from fieldnote.api import (
 from fieldnote.audit import AuditLog
 from fieldnote.candidates import CandidateStore
 from fieldnote.catalog import Catalog
-from fieldnote.crm import Account, CrmSetupError, MockCrm
+from fieldnote.crm import Account, Contact, CrmSetupError, MockCrm
 from fieldnote.extraction import MAX_NOTE_CHARS
 from fieldnote.llm import FakeProvider, ModelError
 from fieldnote.policy import PolicyEngine, Rule, Tier
@@ -139,6 +140,8 @@ ROUTES = [
     ("POST", "/notes/{note_id}/confirm-all", "/notes/1/confirm-all", None),
     ("POST", "/notes/{note_id}/accounts/search", "/notes/1/accounts/search", {"text": "Bayside"}),
     ("POST", "/notes/{note_id}/account", "/notes/1/account", {"crm_id": None}),
+    ("POST", "/notes/{note_id}/contacts/search", "/notes/1/contacts/search", {"text": "Dana"}),
+    ("POST", "/notes/{note_id}/contact", "/notes/1/contact", {"crm_id": None}),
     ("POST", "/notes/{note_id}/write", "/notes/1/write", None),
     ("POST", "/notes/{note_id}/quote", "/notes/1/quote", {"discount": "0"}),
     ("GET", "/notes/{note_id}/quotes", "/notes/1/quotes", None),
@@ -773,6 +776,12 @@ def review_everything(client, headers=REP, choose=True):
 def choose_new_customer(client, headers=REP):
     client.post("/notes/1/accounts/search", json={"text": "Bayside"}, headers=headers)
     assert client.post("/notes/1/account", json={"crm_id": None}, headers=headers).status_code == 200
+    choose_new_contact(client, headers)
+
+
+def choose_new_contact(client, headers=REP):
+    client.post("/notes/1/contacts/search", json={"text": "Dana"}, headers=headers)
+    assert client.post("/notes/1/contact", json={"crm_id": None}, headers=headers).status_code == 200
 
 
 def crm_records(db_path):
@@ -843,7 +852,7 @@ def test_a_crm_failure_answers_with_a_fixed_message_and_can_be_retried(db_path, 
 
     def flaky_crm():
         crm = MockCrm(db_path)
-        if len(attempts) == 1:  # the search works; the first write fails at its first CRM call
+        if len(attempts) == 2:  # both searches work; the first write fails at its first CRM call
             crm.fail_next = 1
         attempts.append(crm)
         return crm
@@ -881,6 +890,7 @@ def test_find_and_pick_a_customer_through_the_api(client, saved, db_path):
     assert picked.status_code == 200 and picked.json() == expected
     assert client.get("/notes/1", headers=REP).json()["account_choice"] == expected
 
+    choose_new_contact(client)
     written = client.post("/notes/1/write", headers=REP).json()
     assert written["records"][0] == {"kind": "account", "crm_id": bayside, "result": "existing customer"}
     assert len(crm_records(db_path)["Accounts"]) == 1
@@ -900,6 +910,66 @@ def test_without_a_crm_searching_is_refused_plainly(db_path, provider):
     review_everything(client, choose=False)
     response = client.post("/notes/1/accounts/search", json={"text": "Bayside"}, headers=REP)
     assert (response.status_code, response.json()) == (503, {"detail": CRM_NOT_SET_UP})
+
+
+def pick_new_account(client):
+    client.post("/notes/1/accounts/search", json={"text": "Bayside"}, headers=REP)
+    client.post("/notes/1/account", json={"crm_id": None}, headers=REP)
+
+
+def test_find_and_pick_a_contact_through_the_api(client, saved, db_path):
+    with MockCrm(db_path) as crm:
+        dana = crm.save_contact(Contact("Dana Reyes", "dana@bayside.example", "555-0100"))
+    review_everything(client, choose=False)
+    pick_new_account(client)
+    assert client.get("/notes/1", headers=REP).json()["contact_choice"] is None
+
+    found = client.post("/notes/1/contacts/search", json={"text": "Dana"}, headers=REP)
+    shown = {"crm_id": dana, "name": "Dana Reyes", "company": None, "email": "dana@bayside.example",
+             "phone": "555-0100"}
+    assert found.status_code == 200 and found.json() == {"contacts": [shown]}
+
+    picked = client.post("/notes/1/contact", json={"crm_id": dana}, headers=REP)
+    assert picked.status_code == 200 and picked.json() == shown | {"created": False}
+    assert client.get("/notes/1", headers=REP).json()["contact_choice"] == shown | {"created": False}
+    written = client.post("/notes/1/write", headers=REP).json()
+    assert written["records"][1] == {"kind": "contact", "crm_id": dana, "result": "existing contact"}
+
+
+@pytest.mark.parametrize("body", [{}, {"crm_id": 5}, {"crm_id": None, "name": "x"}, {"crm_id": ""}, None])
+def test_an_unclear_contact_pick_never_means_new(client, saved, body):
+    review_everything(client, choose=False)
+    pick_new_account(client)
+    client.post("/notes/1/contacts/search", json={"text": "Dana"}, headers=REP)
+    assert client.post("/notes/1/contact", json=body, headers=REP).status_code in (400, 422)
+    assert client.get("/notes/1", headers=REP).json()["contact_choice"] is None
+
+
+def test_an_email_taken_meanwhile_is_explained(client, saved, db_path):
+    client.post("/candidates/3/value", json={"value": "dana@bayside.example"}, headers=REP)
+    client.post("/candidates/3/confirm", headers=REP)
+    review_everything(client)
+    with MockCrm(db_path) as crm:
+        crm.save_contact(Contact("D. Reyes", "dana@bayside.example"))
+    stopped = client.post("/notes/1/write", headers=REP)
+    assert (stopped.status_code, stopped.json()) == (409, {"detail": CONTACT_EXISTS})
+    assert client.get("/notes/1", headers=REP).json()["note"]["locked"] is False
+
+
+def test_a_refused_contact_search_never_opens_the_crm(db_path, provider):
+    opened = []
+
+    def open_crm():
+        opened.append(MockCrm(db_path))
+        return opened[-1]
+
+    client = make_client(db_path, provider, open_crm=open_crm)
+    client.post("/notes", json={"text": NOTE}, headers=REP)
+    review_everything(client, choose=False)
+    ask = lambda user: client.post("/notes/1/contacts/search", json={"text": "Dana"}, headers=user)
+    assert ask(REP).status_code == 400    # the customer is not picked yet
+    assert ask(OWNER).status_code == 403  # not his note
+    assert opened == []
 
 
 def test_a_refused_search_never_opens_the_crm(db_path, provider):
@@ -987,10 +1057,10 @@ def test_the_crm_client_is_closed_after_each_search_and_write(db_path, provider)
     client = make_client(db_path, provider, open_crm=open_crm)
     client.post("/notes", json={"text": NOTE}, headers=REP)
     client.post("/notes/1/write", headers=REP)   # refused: not ready
-    review_everything(client)                    # searches once
+    review_everything(client)                    # searches twice
     client.post("/notes/1/write", headers=REP)   # written
 
-    assert len(opened) == 3 and all(crm.closed for crm in opened)
+    assert len(opened) == 4 and all(crm.closed for crm in opened)
 
 
 def test_the_app_built_from_settings_can_write_to_the_mock_crm(tmp_path):

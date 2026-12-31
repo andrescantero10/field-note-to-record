@@ -39,7 +39,7 @@ flowchart LR
 | Part | Status |
 |---|---|
 | Note capture, AI suggestions with source spans, phone review | Built |
-| Look for the customer in the CRM; the salesperson picks one or says it is new | Built and tested on the mock CRM and a fake Zoho; not yet tried on a real org |
+| Look for the customer and the contact in the CRM; the salesperson picks each one or says it is new | Built and tested on the mock CRM and a fake Zoho; not yet tried on a real org |
 | Write to CRM once, with a policy check per record, then lock | Built: a mock CRM by default, or a real Zoho CRM test org |
 | Pricing engine (line tax, dollar discount, hard stop on a missing price) | Built and tested |
 | Quote draft from a written note, priced by the engine, stored unchangeable | Built, on the phone page |
@@ -58,7 +58,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,538 tests, about 17 seconds
+pytest                      # 1,631 tests, about 17 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -121,11 +121,13 @@ With `LLM_PROVIDER=claude`:
    confirm each item and the promise.
 4. **Someone else.** Switch to *Owner* and tap *Confirm* or *Write to CRM*.
    Both are refused: only the note's author reviews it.
-5. **Pick the customer, then write.** Back as *Sales rep*, tap *Find in CRM*.
-   The first time nothing is found, so tap *New customer*. *Write to CRM*
-   appears: tap it, four records are written and the note locks. Submit the same
-   note again and *Find in CRM* now lists that customer. Tap it, and the second
-   note is linked to it instead of making a copy.
+5. **Pick the customer and the contact, then write.** Back as *Sales rep*, tap
+   *Find in CRM*. The first time nothing is found, so tap *New customer*. Then
+   tap *Find contact* and *New contact*. *Write to CRM* appears: tap it, four
+   records are written and the note locks. Submit the same note again, with a
+   different phone number, and both searches now list what was saved. Pick them:
+   the second note is linked instead of making copies, and the page says the CRM
+   keeps the phone number it had.
 6. **Quote.** Type a discount (for example `500`) and tap *Draft quote*. Every
    line and total comes from the catalog and the pricing engine; the quote is
    marked as needing the owner's approval because it has a discount. The green
@@ -233,8 +235,11 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 - The app shows customers with a similar name and a person picks, so a duplicate
   customer is still possible if he says "new" by mistake. At most ten are shown.
   Zoho may take a moment before its search finds a customer that was just added.
-- Contacts are not looked up yet. One with a known email is updated, which can
-  overwrite the name and phone the CRM already had.
+- The same goes for contacts. For one already in the CRM the app only fills in an
+  email or phone that is empty. A different one is shown on the page but not
+  saved, so a new number has to be changed in the CRM by hand.
+- A new deal copies the lead source of an existing contact. With a new contact
+  the deal has none. The contact search is not yet tried on a real org.
 - A crash in the instant between the CRM saving a record and the app
   remembering it could duplicate that record on retry.
 - Sent: account, contact, deal and follow-up task. Products, promises and
@@ -257,8 +262,7 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Next steps
 
-1. Fit the way a real sales CRM is set up: look for an existing contact and never
-   overwrite what it has, make the visiting salesperson the owner, ask for the
+1. Fit the way a real sales CRM is set up: make the visiting salesperson the owner, ask for the
    billing and shipping addresses, and take discounts off a line instead of the
    whole quote.
 2. The approval screen: ask, approve and decline on the phone page. The rules

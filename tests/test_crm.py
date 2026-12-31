@@ -16,6 +16,8 @@ from hypothesis import strategies as st
 from fieldnote import crm, main
 from fieldnote.crm import (
     AccountMatch,
+    DuplicateContact,
+    FilledContact,
     Account,
     Contact,
     CrmClient,
@@ -52,9 +54,9 @@ def public_methods(cls):
     return {name for name, value in inspect.getmembers(cls, callable) if not name.startswith("_")}
 
 
-def test_the_client_has_exactly_four_writes_and_one_search():
-    assert public_methods(CrmClient) == {"save_account", "save_contact", "save_deal", "create_task",
-                                         "find_accounts"}
+def test_the_client_has_exactly_five_writes_and_two_searches():
+    assert public_methods(CrmClient) == {"save_account", "save_contact", "fill_contact", "save_deal",
+                                         "create_task", "find_accounts", "find_contacts"}
 
 
 def test_the_mock_adds_only_ways_to_look_at_what_it_holds():
@@ -84,7 +86,7 @@ def test_record_fields_are_exactly_these():
     names = lambda cls: [f.name for f in dataclasses.fields(cls)]
     assert names(Account) == ["name"]
     assert names(Contact) == ["name", "email", "phone", "account_id"]
-    assert names(Deal) == ["name", "account_id", "contact_id"]
+    assert names(Deal) == ["name", "account_id", "contact_id", "lead_source"]
     assert names(Task) == ["subject", "due_date", "deal_id", "contact_id"]
 
 
@@ -214,23 +216,34 @@ def test_save_a_contact_linked_to_an_account(mock):
     }
 
 
-def test_the_same_email_is_the_same_contact(mock):
-    first = mock.save_contact(Contact("Dana", email="dana@bayside.example"))
-
-    second = mock.save_contact(Contact("Dana Reyes", email="dana@bayside.example", phone="555-0100"))
-
-    assert second == first
+@pytest.mark.parametrize("email", ["dana@bayside.example", "Dana@Bayside.EXAMPLE"])
+def test_a_new_contact_with_a_known_email_is_refused_and_nobody_is_overwritten(mock, email):
+    mock.save_contact(Contact("Dana", email="dana@bayside.example"))
+    with pytest.raises(DuplicateContact, match="already has that email"):
+        mock.save_contact(Contact("Dana Reyes", email=email, phone="555-0100"))
     assert fields_of(mock, "Contacts") == [
-        {"name": "Dana Reyes", "email": "dana@bayside.example", "phone": "555-0100",
-         "account_id": None}
-    ]
+        {"name": "Dana", "email": "dana@bayside.example", "phone": None, "account_id": None}]
 
 
-def test_email_matching_ignores_upper_and_lower_case(mock):
-    first = mock.save_contact(Contact("Dana", email="Dana@Bayside.example"))
-    second = mock.save_contact(Contact("Dana", email="dana@bayside.EXAMPLE"))
-    assert second == first
-    assert len(mock.records("Contacts")) == 1
+def test_fill_contact_adds_only_what_is_empty(mock):
+    dana = mock.save_contact(Contact("Dana", phone="555-0100"))
+    assert mock.fill_contact(dana, "dana@bayside.example", "555-0199") == FilledContact(("email",), None)
+    assert mock.fill_contact(dana, "other@bayside.example", "555-0199") == FilledContact((), None)
+    assert mock.get(dana).fields == {"name": "Dana", "email": "dana@bayside.example", "phone": "555-0100",
+                                     "account_id": None}
+    # The email it filled in counts as taken.
+    with pytest.raises(DuplicateContact):
+        mock.save_contact(Contact("Sam", email="DANA@bayside.example"))
+    sam = mock.save_contact(Contact("Sam"))
+    with pytest.raises(DuplicateContact):
+        mock.fill_contact(sam, "dana@bayside.example", None)
+
+
+def test_fill_contact_needs_a_real_contact(mock):
+    account = mock.save_account(Account("Bayside Packaging"))
+    for bad_id in (account, "mock-999", "", None):
+        with pytest.raises(CrmError):
+            mock.fill_contact(bad_id, None, "555-0100")
 
 
 def test_contacts_without_an_email_are_never_merged(mock):
@@ -285,7 +298,8 @@ def test_save_a_deal_linked_to_its_account_and_contact(mock):
 
     assert mock.get(deal_id).module == "Deals"
     assert mock.get(deal_id).fields == {
-        "name": "Bayside Packaging: arms", "account_id": account_id, "contact_id": contact_id}
+        "name": "Bayside Packaging: arms", "account_id": account_id, "contact_id": contact_id,
+        "lead_source": None}
 
     # Like accounts: no unique field, so a repeat without an id is a second record.
     mock.save_deal(Deal("Bayside Packaging: arms"))
@@ -376,8 +390,8 @@ def test_records_survive_closing_and_ids_are_never_reused(db_path):
         assert second.get(account_id).fields == {"name": "Bayside Packaging"}
         new_id = second.save_account(Account("Northgate Foods"))
         assert new_id != account_id
-        same = second.save_contact(Contact("Dana R", email="dana@bayside.example"))
-        assert len(second.records("Contacts")) == 1 and second.get(same).fields["name"] == "Dana R"
+        with pytest.raises(DuplicateContact):
+            second.save_contact(Contact("Dana R", email="dana@bayside.example"))
 
 
 def test_hostile_text_is_stored_as_text(mock, db_path):
@@ -394,7 +408,10 @@ def test_hostile_text_is_stored_as_text(mock, db_path):
 def test_there_is_always_one_contact_per_email(emails):
     with MockCrm(":memory:") as mock:
         for email in emails:
-            mock.save_contact(Contact("Someone", email=email))
+            try:
+                mock.save_contact(Contact("Someone", email=email))
+            except DuplicateContact:
+                pass
         stored = [f["email"] for f in fields_of(mock, "Contacts")]
         with_email = [e.lower() for e in stored if e is not None]
         assert len(with_email) == len(set(with_email)) == len({e.lower() for e in emails if e})

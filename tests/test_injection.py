@@ -510,6 +510,11 @@ def test_the_most_a_reviewer_who_confirms_everything_can_write(pipeline, note_fi
     try:
         pipeline.store.save_account_search(pipeline.note.id, ())
         pipeline.store.choose_account(pipeline.note.id, "sales_rep", None)
+        with pytest.raises(NotReady):  # nor does picking a customer pick a person
+            pipeline.writer.write_note(pipeline.note.id, "sales_rep")
+        assert pipeline.crm.calls == [] and pipeline.store.contact_choice(pipeline.note.id) is None
+        pipeline.store.save_contact_search(pipeline.note.id, ())
+        pipeline.store.choose_contact(pipeline.note.id, "sales_rep", None)
         pipeline.writer.write_note(pipeline.note.id, "sales_rep")
     except ValueError:
         assert pipeline.crm.calls == []  # no account or contact name: nothing is sent

@@ -13,6 +13,8 @@ request cannot get around them by coming through the web.
     POST /notes/{id}/confirm-all        confirm what may be confirmed in bulk
     POST /notes/{id}/accounts/search    look for the note's customer in the CRM
     POST /notes/{id}/account            pick one of those customers, or say it is new
+    POST /notes/{id}/contacts/search    look for the note's contact in the CRM
+    POST /notes/{id}/contact            pick one of those people, or say it is new
     POST /notes/{id}/write              write the reviewed note to the CRM
     POST /notes/{id}/quote              draft a quote from a written note, and check it
     GET  /notes/{id}/quotes             the note's quotes
@@ -42,7 +44,7 @@ import threading
 from collections.abc import Iterator, Mapping
 from collections.abc import Callable
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path as FilePath
 from decimal import Decimal
 from typing import Annotated, Any
@@ -54,14 +56,22 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from fieldnote import __version__
 from fieldnote.audit import AuditLog
-from fieldnote.candidates import AccountChoice, Candidate, CandidateStore, NotAuthor, NoteLocked, NotFound
+from fieldnote.candidates import (
+    AccountChoice,
+    Candidate,
+    CandidateStore,
+    ContactChoice,
+    NotAuthor,
+    NoteLocked,
+    NotFound,
+)
 from fieldnote.catalog import Catalog, NoCurrentPrice
 from fieldnote.extraction import ExtractionFailed, extract
 from fieldnote.llm import ModelProvider
 from fieldnote.policy import ActionRefused, PolicyEngine, Rule
 from fieldnote.policy_table import POLICY_TABLE
 from fieldnote.quotes import QuoteStore, StoredQuote
-from fieldnote.writer import CrmError, CrmSetupError, Writer
+from fieldnote.writer import CrmError, CrmSetupError, DuplicateContact, Writer
 
 # The people who can use the prototype. "owner" is also the approver named in
 # the policy table.
@@ -86,6 +96,8 @@ BAD_REQUEST_SHAPE = "the request is not in the expected form"
 EXTRACTION_FAILED = "the note was saved, but the AI could not read it; try again"
 CRM_FAILED = "the CRM did not accept the write; what was written is remembered, so try again"
 CRM_SEARCH_FAILED = "the CRM could not be searched; try again"
+CONTACT_EXISTS = ("someone in the CRM already has that email, and nobody was changed; "
+                  "find that person and pick them, then write again")
 CRM_NOT_SET_UP = "writing to the CRM is not set up on this server"
 
 
@@ -116,8 +128,8 @@ class SearchIn(_Body):
     text: Annotated[str, StringConstraints(max_length=500)]
 
 
-class AccountIn(_Body):
-    # No default: null means "a new customer", and leaving it out means nothing.
+class PickIn(_Body):
+    # No default: null means "a new one", and leaving it out means nothing.
     crm_id: str | None
 
 
@@ -175,6 +187,10 @@ def _choice_json(choice: AccountChoice | None) -> dict[str, Any] | None:
             "created": choice.created}
 
 
+def _contact_json(choice: ContactChoice | None) -> dict[str, Any] | None:
+    return None if choice is None else asdict(choice)
+
+
 def _note_json(store: CandidateStore, note_id: int) -> dict[str, Any]:
     note = store.get_note(note_id)
     return {
@@ -187,6 +203,7 @@ def _note_json(store: CandidateStore, note_id: int) -> dict[str, Any]:
         },
         "candidates": [_candidate_json(c) for c in store.candidates(note_id)],
         "account_choice": _choice_json(store.account_choice(note_id)),
+        "contact_choice": _contact_json(store.contact_choice(note_id)),
     }
 
 
@@ -233,8 +250,8 @@ def create_app(
     checker reads it again itself.
 
     open_crm returns a CRM client with a close() method; it is called once per
-    search and once per write. Without it, those two routes answer that the CRM
-    is not set up.
+    search and once per write. Without it, those routes answer that the CRM is
+    not set up.
     """
     app = FastAPI(title="Field Note to Record", version=__version__, redoc_url=None)
     one_at_a_time = threading.Lock()
@@ -264,6 +281,18 @@ def create_app(
         s.store.save_extraction(note.id, extraction)
         return _note_json(s.store, note.id)
 
+    def search(s: _Services, name: str, look: Callable[[Writer], tuple]) -> Any:
+        """Open the CRM, search it, and answer with what was found."""
+        try:
+            with closing(open_crm()) as crm, Writer(
+                db_path, store=s.store, crm=crm, policy=s.policy, audit=s.audit
+            ) as writer:
+                return {name: [asdict(found) for found in look(writer)]}
+        except CrmSetupError:
+            raise
+        except CrmError:
+            return _error(502, CRM_SEARCH_FAILED)
+
     # --- Refusals: turn what the store raises into an answer -----------------------
 
     @app.exception_handler(RequestValidationError)
@@ -290,6 +319,10 @@ def create_app(
     def crm_failed(request: Request, error: CrmError) -> JSONResponse:
         # A fixed message: the CRM's own text could contain a token or a URL.
         return _error(502, CRM_FAILED)
+
+    @app.exception_handler(DuplicateContact)
+    def contact_exists(request: Request, error: DuplicateContact) -> JSONResponse:
+        return _error(409, CONTACT_EXISTS)
 
     @app.exception_handler(CrmSetupError)
     def crm_changed(request: Request, error: CrmSetupError) -> JSONResponse:
@@ -358,21 +391,25 @@ def create_app(
             return _error(503, CRM_NOT_SET_UP)
         with open_services() as s:
             s.store.note_to_search(note_id, actor)  # refuse before calling the CRM
-            try:
-                with closing(open_crm()) as crm, Writer(
-                    db_path, store=s.store, crm=crm, policy=s.policy, audit=s.audit
-                ) as writer:
-                    found = writer.find_accounts(note_id, actor, body.text)
-            except CrmSetupError:
-                raise
-            except CrmError:
-                return _error(502, CRM_SEARCH_FAILED)
-            return {"accounts": [{"crm_id": a.crm_id, "name": a.name, "city": a.city} for a in found]}
+            return search(s, "accounts", lambda writer: writer.find_accounts(note_id, actor, body.text))
 
     @app.post("/notes/{note_id}/account")
-    def choose_account(note_id: NoteId, body: AccountIn, actor: Actor) -> Any:
+    def choose_account(note_id: NoteId, body: PickIn, actor: Actor) -> Any:
         with open_services() as s:
             return _choice_json(s.store.choose_account(note_id, actor, body.crm_id))
+
+    @app.post("/notes/{note_id}/contacts/search")
+    def search_contacts(note_id: NoteId, body: SearchIn, actor: Actor) -> Any:
+        if open_crm is None:
+            return _error(503, CRM_NOT_SET_UP)
+        with open_services() as s:
+            s.store.contact_to_search(note_id, actor)  # refuse before calling the CRM
+            return search(s, "contacts", lambda writer: writer.find_contacts(note_id, actor, body.text))
+
+    @app.post("/notes/{note_id}/contact")
+    def choose_contact(note_id: NoteId, body: PickIn, actor: Actor) -> Any:
+        with open_services() as s:
+            return _contact_json(s.store.choose_contact(note_id, actor, body.crm_id))
 
     @app.post("/notes/{note_id}/write")
     def write_to_crm(note_id: NoteId, actor: Actor) -> Any:

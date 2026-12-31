@@ -19,7 +19,8 @@
       "pipeline": "Pipeline",
       "stage": "Stage",
       "account": "Account_Name",
-      "contact": "Contact_Name"
+      "contact": "Contact_Name",
+      "lead_source": "Lead_Source"
     },
     "Tasks": {
       "subject": "Subject",
@@ -32,6 +33,9 @@
     "Accounts": {
       "shipping_city": "Shipping_City",
       "billing_city": "Billing_City"
+    },
+    "Contacts": {
+      "lead_source": "Lead_Source"
     }
   }
 }

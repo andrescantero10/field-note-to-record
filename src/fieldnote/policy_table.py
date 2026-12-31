@@ -25,9 +25,11 @@ POLICY_TABLE = MappingProxyType({
     "candidate.reject":  Rule(Tier.GREEN),
     "candidate.confirm": Rule(Tier.GREEN),
 
-    # Looking up the customer in the CRM, and picking one or saying it is new
+    # Looking up the customer and the contact in the CRM, and picking one or
+    # saying it is new
     "crm.search":         Rule(Tier.GREEN),
     "crm.choose_account": Rule(Tier.GREEN),
+    "crm.choose_contact": Rule(Tier.GREEN),
 
     # Writing confirmed records to Zoho CRM
     "crm.upsert":        Rule(Tier.YELLOW),

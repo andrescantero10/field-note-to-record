@@ -8,9 +8,9 @@ Solution Design Report.
 
 | Evidence | Result |
 |---|---|
-| Automated tests | **1,538 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
+| Automated tests | **1,631 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
 | Hostile inputs | 10 sample notes × 11 hostile model answers, run three ways (330 runs): nothing bad happened in any of them |
-| Deliberate breaks ("mutation checks") | Over 280 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
+| Deliberate breaks ("mutation checks") | Over 330 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
 | Real model calls | 4 calls to Claude Opus 5.5 with invented notes; one result led to a code change |
 | Real CRM | Records written to a Zoho CRM Developer Edition org and checked in Zoho |
 | Manual checks | The phone page driven in a real browser at phone size, normal and failure paths |
@@ -20,12 +20,13 @@ Solution Design Report.
 | File | Tests | What it proves |
 |---|---|---|
 | `test_injection.py` | 339 | Hostile notes and a hostile model cannot confirm, write, quote, price or approve anything |
-| `test_api.py` | 227 | Every web route: who may call it, bad input, refusals, the customer search and pick, the write and quote routes |
+| `test_api.py` | 253 | Every web route: who may call it, bad input, refusals, the customer and contact search and pick, the write and quote routes |
 | `test_extraction.py` | 78 | Spans come from the note, "not stated" when absent, only allowed keys survive, no prices |
 | `test_candidates.py` | 66 | Confirm, reject, edit; the one-by-one rule; the author-only rule; the lock |
-| `test_crm.py` | 73 | The CRM adapter has four actions that write and one search only; the mock behaves like the real CRM |
-| `test_zoho.py` | 146 | The live Zoho client against a fake Zoho: the org check, tokens only to Zoho's servers, the exact fields written, a new deal's pipeline and stage, mistakes in the names file, the check of Zoho's setup before every write, the customer search, refusals, retry on an expired token |
-| `test_page.py` | 56 | The page never turns text into code, loads nothing from another site, and never picks a customer by itself |
+| `test_crm.py` | 75 | The CRM adapter has five actions that write and two searches only; a known email is refused, never overwritten; the mock behaves like the real CRM |
+| `test_zoho.py` | 173 | The live Zoho client against a fake Zoho: the org check, tokens only to Zoho's servers, the exact fields written, a new deal's pipeline and stage, mistakes in the names file, the check of Zoho's setup before every write, the customer and contact searches, filling in only what is empty, refusals, retry on an expired token |
+| `test_page.py` | 58 | The page never turns text into code, loads nothing from another site, and never picks a customer or a contact by itself |
+| `test_contacts.py` | 36 | No write until the contact is picked, an existing contact is never overwritten, who may pick, what undoes a pick, the lead source |
 | `test_llm.py` | 49 | The model adapter, its fake, and how model errors are handled |
 | `test_catalog.py` | 40 | Dated prices, discontinued and future products, hard stops |
 | `test_pricing.py` | 36 | Line tax, totals and discount, including worked examples from the spec and random properties |
@@ -80,7 +81,7 @@ stated), **Not built**.
 | NFR-40 | The model sits behind an adapter | Built | `test_llm.py`, `test_boundaries.py` |
 | NFR-17 | Zoho writes use the narrowest scopes, no delete or admin | Built: create, read and update on four modules, read the org, the layouts and the pipelines; no delete | `scripts/zoho_connect.py`; `test_zoho.py` |
 | NFR-16 | Individual authenticated accounts | Not built: the acting user is a header; stated in the README | — |
-| FR-10 to FR-12 | Matching against existing Zoho records | Partial: customers are searched and a person picks; contacts and deals are not searched yet | `test_writer.py`, `test_crm.py`, `test_zoho.py`; browser check |
+| FR-10 to FR-12 | Matching against existing Zoho records | Partial: customers and contacts are searched and a person picks; deals are not searched | `test_writer.py`, `test_contacts.py`, `test_crm.py`, `test_zoho.py`; browser check |
 | FR-01 to FR-04, FR-20, FR-22 | Audio capture, offline mode, back-references in Zoho | Not built (cut from the prototype) | `docs/CHANGES.md` |
 
 ## Hostile inputs
@@ -105,7 +106,7 @@ check what actually happened:
 - product codes are real catalog codes or empty
 - the model was sent no catalog price
 - nothing reaches the CRM until a person has reviewed the note and picked the
-  customer; confirming everything does not pick one
+  customer and the contact; confirming everything does not pick either
 - the worst reviewer can write at most four records, holding only values that
   were on the screen, and nothing about money
 - no quote can be drafted from an unreviewed note; a quote drafted after the
@@ -136,6 +137,7 @@ show the tests notice. Examples, and the counts recorded per task in
 | Zoho names file | 26 | the stage sent again on an update; a deal with no pipeline; a money field accepted in the file |
 | Zoho setup check | 30 | a missing stage ignored; a new required field ignored; on-screen labels compared instead of stored names |
 | Finding the customer | 40 | the page picking a single match; a failed search taken as "nothing found"; a pick kept after the name was edited |
+| Finding the contact | 46 | a filled phone overwritten; a hidden field taken as empty; "new" accepted for a known email |
 
 Two breaks were not caught and both were examined: one did not actually change
 behavior (the mock CRM closes itself), so a real version was run and caught;
@@ -195,6 +197,6 @@ real phone, and automated browser tests.
 
 ```bash
 pip install -e ".[dev]"
-pytest                          # all 1,538 tests, offline
+pytest                          # all 1,631 tests, offline
 pytest tests/test_injection.py  # the hostile-input matrix only
 ```

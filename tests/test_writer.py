@@ -84,7 +84,13 @@ class App:
         if choose:
             self.store.save_account_search(c["account"].note_id, ())
             self.store.choose_account(c["account"].note_id, author, None)  # a new customer
+            self.new_contact(c["account"].note_id, author)
         return c
+
+    def new_contact(self, note_id, author=REP):
+        """Say the contact is new, after a search that found nobody."""
+        self.store.save_contact_search(note_id, ())
+        self.store.choose_contact(note_id, author, None)
 
     def crm_log(self):
         """The audit entries about CRM writes, as (actor, outcome, details)."""
@@ -125,7 +131,7 @@ def test_a_reviewed_note_is_written_as_four_linked_records(app):
     assert account.fields == {"name": "Bayside Packaging"}
     assert contact.fields == {"name": "Dana", "email": None, "phone": None, "account_id": account.id}
     assert deal.fields == {"name": "Bayside Packaging - 2026-11-16", "account_id": account.id,
-                           "contact_id": contact.id}
+                           "contact_id": contact.id, "lead_source": None}
     # "Friday" is already in the subject, so it is not repeated, and no date is sent.
     assert task.fields == {"subject": "Call her Friday", "due_date": None, "deal_id": deal.id,
                            "contact_id": contact.id}
@@ -170,6 +176,7 @@ def test_confirmed_email_and_phone_are_sent_and_rejected_ones_are_not(app):
     app.store.confirm(c["email"].id, REP)
     app.store.edit_value(c["phone"].id, REP, "555-0100")
     app.store.reject(c["phone"].id, REP)
+    app.new_contact(c["account"].note_id)  # the email changed, so he picks again
 
     app.writer.write_note(c["account"].note_id, REP)
 
@@ -386,15 +393,16 @@ def test_the_links_are_kept_one_per_note_and_kind(app, tmp_path):
 
 
 def test_two_notes_about_the_same_person_share_the_contact_by_email(app):
-    for _ in range(2):
+    for known in ((), 1):
         c = app.reviewed_note()
         app.store.edit_value(c["email"].id, REP, "dana@bayside.example")
         app.store.confirm(c["email"].id, REP)
+        found = app.writer.find_contacts(c["account"].note_id, REP, "Dana")
+        app.store.choose_contact(c["account"].note_id, REP, found[0].crm_id if known else None)
         app.writer.write_note(c["account"].note_id, REP)
 
     assert len(app.crm.records("Contacts")) == 1
-    # Known limit: the account name is not unique in the CRM, so a second note
-    # about the same company makes a second account.
+    # The account name is not unique in the CRM: saying "new" twice makes two.
     assert len(app.crm.records("Accounts")) == 2
 
 
@@ -539,6 +547,7 @@ def test_an_existing_customer_is_linked_and_left_as_it_is(app):
 
     found = app.writer.find_accounts(note_id, REP, "Bayside Packaging")
     choice = app.store.choose_account(note_id, REP, bayside)
+    app.new_contact(note_id)
     result = app.writer.write_note(note_id, REP)
 
     assert found == (FoundAccount(bayside, "Bayside Packaging, Boca", None),)
@@ -559,6 +568,7 @@ def test_a_new_customer_is_created_even_beside_one_with_the_same_name(app):
     note_id, other = ready_note(app, "Bayside Packaging")
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, None)
+    app.new_contact(note_id)
 
     result = app.writer.write_note(note_id, REP)
 
@@ -696,6 +706,7 @@ def test_the_pick_can_change_after_a_half_finished_write(app, monkeypatch):
     note_id, first, second = ready_note(app, "Bayside Packaging", "Bayside Marina")
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, first)
+    app.new_contact(note_id)
     monkeypatch.setattr(app.crm, "save_deal", lambda *a: (_ for _ in ()).throw(CrmError("no")))
     with pytest.raises(CrmError):
         app.writer.write_note(note_id, REP)
@@ -713,6 +724,7 @@ def test_an_account_the_app_already_created_cannot_be_swapped(app, monkeypatch):
     note_id, other = ready_note(app, "Bayside Marina")
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, None)
+    app.new_contact(note_id)
     monkeypatch.setattr(app.crm, "save_deal", lambda *a: (_ for _ in ()).throw(CrmError("no")))
     with pytest.raises(CrmError):
         app.writer.write_note(note_id, REP)
@@ -729,6 +741,7 @@ def test_a_written_note_keeps_its_customer(app, tmp_path):
     note_id, bayside = ready_note(app, "Bayside Packaging")
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, bayside)
+    app.new_contact(note_id)
     app.writer.write_note(note_id, REP)
 
     app.crm.calls.clear()
@@ -751,12 +764,14 @@ def test_a_known_contact_is_not_moved_to_a_duplicate_customer(app):
     # The worst case before this step: the same company twice, and the contact
     # moved to the copy.
     note_id, bayside = ready_note(app, "Bayside Packaging")
-    app.crm.save_contact(Contact("Dana", email="dana@bayside.example", account_id=bayside))
+    dana = app.crm.save_contact(Contact("Dana", email="dana@bayside.example", account_id=bayside))
     email = app.store.candidates(note_id)[2]
     app.store.edit_value(email.id, REP, "dana@bayside.example")
     app.store.confirm(email.id, REP)
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, bayside)
+    app.writer.find_contacts(note_id, REP, "Dana")
+    app.store.choose_contact(note_id, REP, dana)
     app.writer.write_note(note_id, REP)
     assert len(app.crm.records("Accounts")) == 1
     assert [c["account_id"] for c in fields_of(app, "Contacts")] == [bayside]

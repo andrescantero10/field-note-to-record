@@ -47,9 +47,9 @@ button {
 button.main { color: #fff; background: #1f5fbf; border-color: #1f5fbf; }
 button:disabled { opacity: 0.5; }
 .buttons { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.6rem 0; }
-/* Customers to pick from: one per line, so a long name still fits a phone. */
+/* Customers or people to pick from: one per line, so a long name still fits a phone. */
 .customers { display: grid; gap: 0.5rem; margin: 0.6rem 0; }
-.customers button { text-align: left; overflow-wrap: anywhere; }
+.customers button { padding-block: 0.5rem; text-align: left; overflow-wrap: anywhere; }
 
 /* The note stays in view while the suggestions scroll under it. */
 #note-view {
@@ -121,3 +121,6 @@ mark { background: #ffe27a; }
   color: #fff;
   background: #1c2430;
 }
+
+/* The note and the CRM disagree about a contact's email or phone. */
+.warnline { margin: 0.3rem 0; padding: 0.4rem 0.6rem; border-radius: 6px; background: #fde6c8; overflow-wrap: anywhere; }

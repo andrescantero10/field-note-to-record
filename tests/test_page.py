@@ -175,6 +175,21 @@ def test_the_page_never_picks_the_customer_by_itself():
     assert SCRIPT.count('"/account"') == 1
 
 
+def test_the_page_never_picks_the_contact_by_itself():
+    uses = [line.strip() for line in SCRIPT.splitlines() if "pickContact(" in line]
+    assert uses[0].startswith("async function pickContact(")
+    assert len(uses) == 3
+    assert all("makeButton(" in line and "() => pickContact(" in line for line in uses[1:])
+    assert SCRIPT.count('"/contact"') == 1
+
+
+def test_write_is_not_offered_until_the_contact_is_picked():
+    rule = SCRIPT[SCRIPT.index('byId("write-crm").hidden ='):]
+    rule = rule[:rule.index(";\n")]
+    assert "view.contact_choice === null || changingContact" in rule
+    assert SCRIPT.index("  drawContact();\n") < SCRIPT.index('byId("write-crm").hidden =')
+
+
 def test_write_is_not_offered_while_the_customer_is_being_changed():
     # Otherwise the pick he is about to replace could be written.
     rule = SCRIPT[SCRIPT.index('byId("write-crm").hidden ='):]

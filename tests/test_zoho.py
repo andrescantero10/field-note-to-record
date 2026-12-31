@@ -19,9 +19,12 @@ from fieldnote.crm import (
     Account,
     AccountMatch,
     Contact,
+    ContactMatch,
     CrmError,
     CrmSetupError,
     Deal,
+    DuplicateContact,
+    FilledContact,
     Task,
     ZohoCrm,
     describe_org,
@@ -59,9 +62,9 @@ def standard_layouts():
         "Accounts": [layout("71", field("Account_Name", True), field("Website"), field("Owner", True),
                             field("Billing_City"), field("Shipping_City"))],
         "Contacts": [layout("72", field("First_Name"), field("Last_Name", True), field("Email"),
-                            field("Phone"), field("Account_Name"))],
+                            field("Phone"), field("Account_Name"), field("Lead_Source"))],
         "Deals": [layout("73", field("Deal_Name", True), field("Pipeline", True), field("Stage", True),
-                         field("Account_Name"), field("Contact_Name"), field("Amount"))],
+                         field("Account_Name"), field("Contact_Name"), field("Amount"), field("Lead_Source"))],
         "Tasks": [layout("74", field("Subject", True), field("Due_Date"), field("What_Id"),
                          field("Who_Id"))],
     }
@@ -87,6 +90,7 @@ class FakeZoho:
         self.layouts = standard_layouts()
         self.pipelines = {"73": [pipeline(name, *stages) for name, stages in PIPELINES.items()]}
         self.accounts = []      # what a search can find
+        self.contacts = []
         self.refuse_search = None    # (HTTP status, Zoho error code) for a search
         self.refuse_settings = None  # (HTTP status, Zoho error code) for the setup questions
 
@@ -112,6 +116,16 @@ class FakeZoho:
             code, self.refuse_next = self.refuse_next, None
             return httpx2.Response(400, json={"data": [{"code": code, "status": "error",
                                                         "message": "bad", "details": {}}]})
+        if request.method == "GET":
+            contact_id = request.url.path.removeprefix("/crm/v8/Contacts/")
+            found = [c for c in self.contacts if c["id"] == contact_id]
+            return httpx2.Response(200, json={"data": found}) if found else httpx2.Response(204)
+        if request.url.path.startswith("/crm/v8/Contacts"):
+            (sent,) = json.loads(request.content)["data"]
+            if sent.get("Email") in [c["Email"] for c in self.contacts if c["Email"]]:
+                return httpx2.Response(400, json={"data": [{
+                    "code": "DUPLICATE_DATA", "status": "error", "message": "duplicate data",
+                    "details": {"api_name": "Email", "id": "5559999"}}]})
         if request.url.path.startswith("/crm/v8/Deals"):
             refused = self.check_deal(request)
             if refused:
@@ -125,11 +139,22 @@ class FakeZoho:
         }]})
 
     def search(self, request):
-        assert request.method == "GET" and request.url.path == "/crm/v8/Accounts/search"
+        assert request.method == "GET"
         if self.refuse_search:
             status, code = self.refuse_search
             return httpx2.Response(status, json={"code": code, "status": "error"})
         query = dict(request.url.params)
+        if request.url.path == "/crm/v8/Contacts/search":
+            assert query["fields"] == "First_Name,Last_Name,Email,Phone,Account_Name"
+            if "email" in query:
+                assert "criteria" not in query  # Zoho would then ignore the email
+                found = [c for c in self.contacts if (c["Email"] or "").lower() == query["email"].lower()]
+            else:
+                part, word = re.fullmatch(r"\((First_Name|Last_Name):equals:([^\W_]+)\)",
+                                          query["criteria"]).groups()
+                found = [c for c in self.contacts if word.lower() in (c[part] or "").lower()]
+            return httpx2.Response(200, json={"data": found}) if found else httpx2.Response(204)
+        assert request.url.path == "/crm/v8/Accounts/search"
         # Zoho: "When using the equals operator in the Search API, it behaves like contains".
         word = re.fullmatch(r"\(Account_Name:equals:([^\W_]+)\)", query["criteria"]).group(1)
         assert query["fields"] == "Account_Name,Shipping_City,Billing_City"
@@ -176,9 +201,9 @@ class FakeZoho:
                                           "expires_in": 3600})
 
     def record_calls(self):
-        """(method, path, body) of every call to the records API."""
+        """(method, path, body) of every call that writes a record."""
         return [(r.method, r.url.path, json.loads(r.content)) for r in self.requests
-                if r.url.path.startswith("/crm/v8/") and r.url.path != "/crm/v8/org"
+                if r.method != "GET" and r.url.path.startswith("/crm/v8/") and r.url.path != "/crm/v8/org"
                 and not r.url.path.startswith(SETTINGS) and not r.url.path.endswith("/search")]
 
 
@@ -311,14 +336,13 @@ def test_an_id_that_is_not_a_zoho_id_is_refused(crm, zoho, bad_id):
     assert zoho.record_calls() == []
 
 
-def test_save_a_contact_with_an_email_uses_the_email_to_find_it(crm, zoho):
+def test_a_new_contact_is_created_never_upserted(crm, zoho):
     crm.save_contact(Contact("Priya Shah", email="priya@northgatefoods.example", phone="555-0142",
                              account_id="1001"))
 
-    assert zoho.record_calls() == [("POST", "/crm/v8/Contacts/upsert", {
+    assert zoho.record_calls() == [("POST", "/crm/v8/Contacts", {
         "data": [{"First_Name": "Priya", "Last_Name": "Shah", "Email": "priya@northgatefoods.example",
                   "Phone": "555-0142", "Account_Name": {"id": "1001"}}],
-        "duplicate_check_fields": ["Email"],
     })]
 
 
@@ -364,7 +388,7 @@ def test_the_app_writes_these_fields_and_no_others(crm, zoho):
     for existing_id in (None, "5551234"):
         crm.save_account(Account("A"), existing_id)
         crm.save_contact(Contact("Priya Shah", "p@x.example", "555-0142", "1001"), existing_id)
-        crm.save_deal(Deal("D", "1001", "1002"), existing_id)
+        crm.save_deal(Deal("D", "1001", "1002", "Trade Show"), existing_id)
     crm.create_task(Task("T", date(2026, 11, 20), "1003", "1002"))
 
     sent = {}
@@ -374,7 +398,7 @@ def test_the_app_writes_these_fields_and_no_others(crm, zoho):
     assert sent == {
         "Accounts": {"Account_Name"},
         "Contacts": {"First_Name", "Last_Name", "Email", "Phone", "Account_Name"},
-        "Deals": {"Deal_Name", "Pipeline", "Stage", "Account_Name", "Contact_Name"},
+        "Deals": {"Deal_Name", "Pipeline", "Stage", "Account_Name", "Contact_Name", "Lead_Source"},
         "Tasks": {"Subject", "Due_Date", "What_Id", "$se_module", "Who_Id"},
     }
 
@@ -404,21 +428,22 @@ def test_a_new_name_in_the_file_is_the_name_sent(zoho, tmp_path):
     zoho.layouts = {module: [layout(ids[module], *map(field, fields.values()))]
                     for module, fields in renamed["fields"].items()}
     zoho.layouts["Accounts"][0]["sections"][0]["fields"] += [field("Billing_City"), field("Shipping_City")]
+    zoho.layouts["Contacts"][0]["sections"][0]["fields"] += [field("Lead_Source")]
     client = make_client(zoho, names=load_zoho_names(write_names(tmp_path, renamed)))
     client.connect()
 
     client.save_account(Account("A"))
     client.save_contact(Contact("Priya Shah", "p@x.example", "555-0142", "1001"))
-    client.save_deal(Deal("D", "1001", "1002"))
+    client.save_deal(Deal("D", "1001", "1002", "Trade Show"))
     client.create_task(Task("T", date(2026, 11, 20), "1003", "1002"))
 
     account, contact, deal, task = [body for _, _, body in zoho.record_calls()]
     assert account["data"] == [{"X_Account_Name": "A"}]
     assert contact == {"data": [{"X_First_Name": "Priya", "X_Last_Name": "Shah", "X_Email": "p@x.example",
-                                 "X_Phone": "555-0142", "X_Account_Name": {"id": "1001"}}],
-                       "duplicate_check_fields": ["X_Email"]}
+                                 "X_Phone": "555-0142", "X_Account_Name": {"id": "1001"}}]}
     assert deal["data"] == [{"X_Deal_Name": "D", "Pipeline": "Rentals", "Stage": "New Rental",
-                             "X_Account_Name": {"id": "1001"}, "X_Contact_Name": {"id": "1002"}}]
+                             "X_Account_Name": {"id": "1001"}, "X_Contact_Name": {"id": "1002"},
+                             "X_Lead_Source": "Trade Show"}]
     assert task["data"] == [{"X_Subject": "T", "X_Due_Date": "2026-11-20", "X_What_Id": {"id": "1003"},
                              "$se_module": "Deals", "X_Who_Id": {"id": "1002"}}]
 
@@ -474,6 +499,7 @@ def _with(value, *path):
     _with({}, "read_only"),
     _with({"Accounts": {"shipping_city": "Shipping_City", "billing_city": "Total_Cost"}}, "read_only"),
     _with({"Accounts": {"shipping_city": "Shipping_City"}}, "read_only"),
+    _with({}, "read_only", "Contacts"),
     _with([], "fields"),
 ])
 def test_a_names_file_with_a_mistake_is_refused(tmp_path, change):
@@ -756,6 +782,123 @@ def test_an_unreadable_search_answer_is_an_error(zoho, account):
         client.find_accounts("Bayside")
 
 
+# --- Finding a contact, and never overwriting one ------------------------------------------------
+
+
+def zoho_contact(number, first, last, email=None, phone=None, company=None, lead_source=None):
+    return {"id": str(number), "First_Name": first, "Last_Name": last, "Email": email, "Phone": phone,
+            "Account_Name": company and {"id": str(company[0]), "name": company[1]},
+            "Lead_Source": lead_source}
+
+
+def test_find_contacts_same_email_first_then_people_at_the_customer(crm, zoho):
+    zoho.contacts = [
+        zoho_contact(601, "Dana", "Abbott", company=(502, "Harbor Foods")),
+        zoho_contact(602, "Dana", "Reyes", None, "555-0100", (501, "Bayside Packaging")),
+        zoho_contact(603, None, "Ito", "DANA@bayside.example", company=(502, "Harbor Foods")),
+        zoho_contact(604, "Sam", "Lee"),
+    ]
+    assert crm.find_contacts("Dana", "dana@bayside.example", "501") == (
+        ContactMatch("603", "Ito", "Harbor Foods", "502", "DANA@bayside.example", None),
+        ContactMatch("602", "Dana Reyes", "Bayside Packaging", "501", None, "555-0100"),
+        ContactMatch("601", "Dana Abbott", "Harbor Foods", "502", None, None),
+    )
+    assert zoho.record_calls() == []  # a search saves nothing
+
+
+def test_contacts_are_found_by_last_name_too(crm, zoho):
+    zoho.contacts = [zoho_contact(601, "Dana", "Reyes"), zoho_contact(602, None, "Ito")]
+    assert [p.id for p in crm.find_contacts("Mr. Ito", None, None)] == ["602"]
+    assert [p.id for p in crm.find_contacts("reyes", None, None)] == ["601"]
+
+
+@pytest.mark.parametrize("email", [None, "not an email", "a@b c", "@", "x@y&criteria=(Email:equals:z) "])
+def test_text_that_is_not_an_email_is_not_searched_as_one(crm, zoho, email):
+    zoho.contacts = [zoho_contact(601, "Dana", "Reyes")]
+    assert [p.id for p in crm.find_contacts("Dana)or(x", email, None)] == ["601"]
+    assert not any("email" in dict(r.url.params) for r in zoho.requests if r.url.path.endswith("/search"))
+
+
+@pytest.mark.parametrize("status", [400, 500])
+def test_a_failed_contact_search_is_never_taken_as_nobody_found(crm, zoho, status):
+    zoho.refuse_search = (status, "INTERNAL_ERROR")
+    with pytest.raises(CrmError, match=f"HTTP {status}"):
+        crm.find_contacts("Dana", None, None)
+
+
+def test_an_unreadable_contact_in_a_search_is_an_error(crm, zoho):
+    for change in ({"id": "x"}, {"Last_Name": None}, {"Last_Name": " "}, {"Account_Name": "Bayside"}):
+        zoho.contacts = [zoho_contact(601, "Dana", "Reyes") | change]
+        with pytest.raises(CrmError, match="unreadable"):
+            crm.find_contacts("Dana", None, None)
+
+
+def test_fill_contact_sends_only_what_zoho_has_empty(crm, zoho):
+    zoho.contacts = [zoho_contact(601, "Dana", "Reyes", "dana@bayside.example", "  ", lead_source="Trade Show")]
+    assert crm.fill_contact("601", "other@bayside.example", "555-0199") == FilledContact(("phone",), "Trade Show")
+    assert zoho.record_calls() == [("PUT", "/crm/v8/Contacts/601", {"data": [{"Phone": "555-0199"}]})]
+
+
+def test_fill_contact_with_nothing_to_add_sends_nothing(crm, zoho):
+    zoho.contacts = [zoho_contact(601, "Dana", "Reyes", "dana@bayside.example", "555-0100")]
+    assert crm.fill_contact("601", "other@bayside.example", "555-0199") == FilledContact((), None)
+    assert crm.fill_contact("601", None, None) == FilledContact((), None)
+    assert zoho.record_calls() == []
+
+
+@pytest.mark.parametrize("hidden", ["Email", "Phone", "Lead_Source"])
+def test_a_field_zoho_does_not_show_is_never_taken_as_empty(crm, zoho, hidden):
+    contact = zoho_contact(601, "Dana", "Reyes")
+    del contact[hidden]
+    zoho.contacts = [contact]
+    with pytest.raises(CrmError, match="unreadable"):
+        crm.fill_contact("601", "dana@bayside.example", "555-0199")
+    assert zoho.record_calls() == []
+
+
+def test_an_answer_about_someone_else_is_not_used(crm, zoho, monkeypatch):
+    monkeypatch.setattr(crm, "_read", lambda *a: {"data": [zoho_contact(602, "Sam", "Lee")]})
+    with pytest.raises(CrmError, match="unreadable"):
+        crm.fill_contact("601", None, "555-0199")
+    assert zoho.record_calls() == []
+
+
+@pytest.mark.parametrize("contact_id", ["601", "mock-1", "", "../org", None])
+def test_filling_in_a_contact_that_is_not_there_is_an_error(crm, zoho, contact_id):
+    with pytest.raises(CrmError) as caught:
+        crm.fill_contact(contact_id, None, "555-0199")
+    assert zoho.record_calls() == [] and not isinstance(caught.value, CrmSetupError)
+
+
+def test_a_contact_that_cannot_be_read_does_not_claim_nothing_was_saved(crm, zoho, monkeypatch):
+    # The page adds "Nothing was saved" to a setup error, but by now the
+    # account may be saved.
+    monkeypatch.setattr(crm, "_read", lambda *a: (_ for _ in ()).throw(CrmSetupError("may not read")))
+    with pytest.raises(CrmError) as caught:
+        crm.fill_contact("601", None, "555-0199")
+    assert not isinstance(caught.value, CrmSetupError)
+
+
+def test_filling_in_someone_elses_email_is_refused(crm, zoho):
+    zoho.contacts = [zoho_contact(601, "Dana", "Reyes"), zoho_contact(602, "Sam", "Lee", "sam@bayside.example")]
+    with pytest.raises(DuplicateContact):
+        crm.fill_contact("601", "sam@bayside.example", None)
+
+
+def test_contacts_before_connect_ask_nothing(zoho):
+    for call in (lambda c: c.find_contacts("Dana", None, None), lambda c: c.fill_contact("601", None, "5")):
+        with pytest.raises(CrmError, match="not connected"):
+            call(make_client(zoho))
+    assert zoho.requests == []
+
+
+def test_only_a_new_deal_gets_a_lead_source(crm, zoho):
+    crm.save_deal(Deal("D", lead_source="Trade Show"))
+    crm.save_deal(Deal("D", lead_source="Trade Show"), existing_id="5551234")
+    crm.save_deal(Deal("D"))
+    assert ["Lead_Source" in body["data"][0] for _, _, body in zoho.record_calls()] == [True, False, False]
+
+
 # --- When Zoho says no -------------------------------------------------------------------------
 
 
@@ -861,6 +1004,10 @@ def test_the_writer_sends_a_reviewed_note_to_zoho_once(crm, zoho, tmp_path):
             assert [m.crm_id for m in writer.find_accounts(note.id, "sales_rep", "Northgate")] == ["777"]
             store.choose_account(note.id, "sales_rep", None)  # another site: a new customer
 
+            zoho.contacts = [zoho_contact(888, "Priya", "Shah", lead_source="Trade Show")]
+            assert [p.crm_id for p in writer.find_contacts(note.id, "sales_rep", "Priya Shah")] == ["888"]
+            store.choose_contact(note.id, "sales_rep", None)  # another person: a new contact
+
             first = writer.write_note(note.id, "sales_rep")
             again = writer.write_note(note.id, "sales_rep")
 
@@ -923,7 +1070,7 @@ def test_a_refusal_that_names_an_existing_record_is_still_a_refusal(zoho):
     client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
                      allowed_org_id=ORG_ID, http=httpx2.Client(transport=httpx2.MockTransport(duplicate)))
     client.connect()
-    with pytest.raises(CrmError, match="DUPLICATE_DATA"):
+    with pytest.raises(DuplicateContact):
         client.save_contact(Contact("Dana", email="dana@bayside.example"))
 
 

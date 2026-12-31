@@ -1,9 +1,9 @@
 """CRM adapter: the only module that will talk to Zoho CRM.
 
-It offers four actions that write, and one that only looks:
+It offers five actions that write, and two that only look:
 
-    save_account    save_contact    save_deal    create_task
-    find_accounts
+    save_account    save_contact    fill_contact    save_deal    create_task
+    find_accounts   find_contacts
 
 There is deliberately no action for quotes or invoices, none that sends
 anything to a customer, and none that deletes a record.
@@ -28,8 +28,10 @@ in that file is gone, or Zoho requires a field the app may leave blank, it stops
 before any record is sent. It only reads the setup and never changes it.
 
 The mock copies the real CRM where it matters for our code:
-- A contact's email is unique. Saving a contact whose email already exists
-  updates that contact instead of making a second one.
+- A contact's email is unique. Creating a contact whose email someone already
+  has is refused, so nobody is overwritten by accident. fill_contact is the only
+  way to change a contact the app did not create, and it only fills in an email
+  or a phone that is empty.
 - Accounts and deals have no unique field. Saving the same one twice without
   an id makes two records. Preventing that is the caller's job: it must look
   for the account first, remember the id it got back, and pass it as
@@ -68,6 +70,13 @@ class CrmSetupError(CrmError):
     """Zoho is not set up the way the app expects. Raised before any record is
     sent. Its message is safe to show: only names of fields, layouts, stages
     and pipelines, never a token or an address."""
+
+
+class DuplicateContact(CrmError):
+    """Someone in the CRM already has that email. Nobody was changed."""
+
+    def __init__(self) -> None:
+        super().__init__("someone in the CRM already has that email")
 
 
 # --- The records we send ---------------------------------------------------------------
@@ -111,11 +120,13 @@ class Deal:
     name: str
     account_id: str | None = None
     contact_id: str | None = None
+    lead_source: str | None = None  # copied from the contact, only when the deal is created
 
     def __post_init__(self) -> None:
         _text("name", self.name)
         _optional_text("account_id", self.account_id)
         _optional_text("contact_id", self.contact_id)
+        _optional_text("lead_source", self.lead_source)
 
 
 @dataclass(frozen=True)
@@ -136,7 +147,7 @@ class Task:
         _optional_text("contact_id", self.contact_id)
 
 
-# --- Finding an account by its name -------------------------------------------------------
+# --- Finding an account or a contact -----------------------------------------------------
 
 MAX_MATCHES = 10
 MAX_SEARCH_WORDS = 4
@@ -162,7 +173,7 @@ def _search_words(text: str) -> list[str]:
     telling = [w for w in words if w not in _COMMON_WORDS]
     chosen = list(dict.fromkeys(telling or words))[:MAX_SEARCH_WORDS]
     if not chosen:
-        raise ValueError("type at least two letters of the customer's name")
+        raise ValueError("type at least two letters of the name to look for")
     return chosen
 
 
@@ -174,6 +185,47 @@ def _closest(words: list[str], accounts: list[AccountMatch]) -> tuple[AccountMat
     unique = {account.id: account for account in accounts if shared(account)}
     ranked = sorted(unique.values(), key=lambda a: (-shared(a), a.name.lower(), a.id))
     return tuple(ranked[:MAX_MATCHES])
+
+
+@dataclass(frozen=True)
+class ContactMatch:
+    """A person already in the CRM."""
+
+    id: str
+    name: str
+    company: str | None
+    company_id: str | None
+    email: str | None
+    phone: str | None
+
+
+@dataclass(frozen=True)
+class FilledContact:
+    """What fill_contact did, and the contact's lead source."""
+
+    filled: tuple[str, ...]  # "email", "phone", both or neither
+    lead_source: str | None
+
+
+def _same_email(a: str | None, b: str | None) -> bool:
+    return a is not None and b is not None and a.strip().lower() == b.strip().lower()
+
+
+def _closest_people(words: list[str], email: str | None, account_id: str | None,
+                    people: list[ContactMatch]) -> tuple[ContactMatch, ...]:
+    """First whoever has the note's email, then people at the note's customer,
+    then those whose name holds the most words."""
+    def rank(p: ContactMatch) -> tuple[Any, ...]:
+        shared = sum(word in p.name.lower() for word in words)
+        at_customer = account_id is not None and p.company_id == account_id
+        return (not _same_email(p.email, email), not at_customer, -shared, p.name.lower(), p.id)
+
+    unique = {p.id: p for p in people}
+    return tuple(sorted(unique.values(), key=rank)[:MAX_MATCHES])
+
+
+def _is_empty(value: str | None) -> bool:
+    return value is None or not value.strip()
 
 
 # --- The actions ----------------------------------------------------------------------------
@@ -189,7 +241,14 @@ class CrmClient(Protocol):
 
     def save_account(self, account: Account, existing_id: str | None = None) -> str: ...
 
-    def save_contact(self, contact: Contact, existing_id: str | None = None) -> str: ...
+    def save_contact(self, contact: Contact, existing_id: str | None = None) -> str:
+        """existing_id: only for a contact this app created itself."""
+        ...
+
+    def fill_contact(self, contact_id: str, email: str | None, phone: str | None) -> FilledContact:
+        """Add the email and the phone where the contact has none. What is
+        already there, and everything else about the contact, stays."""
+        ...
 
     def save_deal(self, deal: Deal, existing_id: str | None = None) -> str: ...
 
@@ -197,6 +256,11 @@ class CrmClient(Protocol):
 
     def find_accounts(self, text: str) -> tuple[AccountMatch, ...]:
         """Accounts with a similar name, closest first. Changes nothing."""
+        ...
+
+    def find_contacts(self, text: str, email: str | None,
+                      account_id: str | None) -> tuple[ContactMatch, ...]:
+        """People with that email or a similar name, closest first. Changes nothing."""
         ...
 
 
@@ -326,6 +390,43 @@ class MockCrm:
         # The mock keeps no city.
         return _closest(words, [AccountMatch(r.id, r.fields["name"], None) for r in self.records(ACCOUNTS)])
 
+    def find_contacts(self, text: str, email: str | None,
+                      account_id: str | None) -> tuple[ContactMatch, ...]:
+        words = _search_words(text)
+        self._remember("find_contacts")
+        companies = {r.id: r.fields["name"] for r in self.records(ACCOUNTS)}
+        people = [ContactMatch(r.id, r.fields["name"], companies.get(r.fields["account_id"]),
+                               r.fields["account_id"], r.fields["email"], r.fields["phone"])
+                  for r in self.records(CONTACTS)]
+        found = [p for p in people if _same_email(p.email, email) or any(w in p.name.lower() for w in words)]
+        return _closest_people(words, email, account_id, found)
+
+    def fill_contact(self, contact_id: str, email: str | None, phone: str | None) -> FilledContact:
+        self._remember("fill_contact")
+        if contact_id is None:
+            raise CrmError("no contact was named")
+        self._require(contact_id, CONTACTS)
+        fields = self.get(contact_id).fields
+        new = {name: value for name, value in (("email", email), ("phone", phone))
+               if value is not None and _is_empty(fields[name])}
+        if "email" in new:
+            self._require_free_email(new["email"], contact_id)
+        if new:
+            fields = fields | new
+            self._conn.execute(
+                "UPDATE mock_crm_records SET fields = ?, email_key = ? WHERE number = ?",
+                (json.dumps(fields), fields["email"].lower() if fields["email"] else None,
+                 _number(contact_id)))
+        return FilledContact(tuple(new), fields.get("lead_source"))
+
+    def _require_free_email(self, email: str, contact_id: str | None) -> None:
+        """Refuse an email that belongs to someone other than contact_id."""
+        row = self._conn.execute(
+            "SELECT number FROM mock_crm_records WHERE module = ? AND email_key = ?",
+            (CONTACTS, email.lower())).fetchone()
+        if row is not None and f"{_ID_PREFIX}{row[0]}" != contact_id:
+            raise DuplicateContact()
+
     def save_account(self, account: Account, existing_id: str | None = None) -> str:
         self._begin("save_account", account, Account)
         return self._save(ACCOUNTS, account, existing_id)
@@ -335,18 +436,9 @@ class MockCrm:
         self._require(contact.account_id, ACCOUNTS)
         self._require(existing_id, CONTACTS)
 
-        email_key = contact.email.lower() if contact.email else None
-        if email_key is not None:
-            row = self._conn.execute(
-                "SELECT number FROM mock_crm_records WHERE module = ? AND email_key = ?",
-                (CONTACTS, email_key),
-            ).fetchone()
-            owner = None if row is None else f"{_ID_PREFIX}{row[0]}"
-            if existing_id is None:
-                existing_id = owner  # the same email is the same contact
-            elif owner is not None and owner != existing_id:
-                raise CrmError("another contact already has that email")
-        return self._save(CONTACTS, contact, existing_id, email_key)
+        if contact.email:
+            self._require_free_email(contact.email, existing_id)
+        return self._save(CONTACTS, contact, existing_id, contact.email.lower() if contact.email else None)
 
     def save_deal(self, deal: Deal, existing_id: str | None = None) -> str:
         self._begin("save_deal", deal, Deal)
@@ -384,19 +476,19 @@ NAMES_PATH = Path(__file__).with_name("zoho_names.json")
 FIELDS_WE_WRITE = {
     ACCOUNTS: {"name"},
     CONTACTS: {"first_name", "last_name", "email", "phone", "account"},
-    DEALS: {"name", "pipeline", "stage", "account", "contact"},
+    DEALS: {"name", "pipeline", "stage", "account", "contact", "lead_source"},
     TASKS: {"subject", "due_date", "deal", "contact"},
 }
 
 # Fields the app looks at but never writes.
-FIELDS_WE_READ = {ACCOUNTS: {"shipping_city", "billing_city"}}
+FIELDS_WE_READ = {ACCOUNTS: {"shipping_city", "billing_city"}, CONTACTS: {"lead_source"}}
 
 # Of those we write, the ones a note can leave blank. Zoho must not require them, or it
 # would refuse a record after the first ones were already saved.
 SOMETIMES_BLANK = {
     ACCOUNTS: set(),
     CONTACTS: {"first_name", "email", "phone"},
-    DEALS: set(),
+    DEALS: {"lead_source"},
     TASKS: {"due_date", "deal"},
 }
 
@@ -715,6 +807,65 @@ class ZohoCrm:
                 raise CrmError("Zoho's answer to the search was unreadable") from None
         return _closest(words, found)
 
+    def find_contacts(self, text: str, email: str | None,
+                      account_id: str | None) -> tuple[ContactMatch, ...]:
+        words = _search_words(text)
+        if not self._connected:
+            raise CrmError("not connected to Zoho; connect() must succeed first")
+        zoho = self._names.fields[CONTACTS]
+        # Zoho does not document how to ask for "first or last name" in one
+        # search, so each is asked on its own.
+        searches = [{"criteria": f"({zoho[part]}:equals:{word})"}
+                    for word in words for part in ("first_name", "last_name")]
+        if email is not None and re.fullmatch(r"[\w.+'-]+@[\w.-]+", email.strip()):
+            searches.append({"email": email.strip()})
+        wanted = ",".join(zoho[part] for part in ("first_name", "last_name", "email", "phone", "account"))
+        found = []
+        for search in searches:
+            answer = self._read(f"{CONTACTS}/search", {**search, "fields": wanted},
+                                "search the contacts in Zoho")
+            try:
+                for record in answer["data"] if answer else []:
+                    company = record[zoho["account"]] or {}
+                    match = ContactMatch(
+                        record["id"], f"{record[zoho['first_name']] or ''} {record[zoho['last_name']]}".strip(),
+                        company.get("name"), company.get("id"), record[zoho["email"]], record[zoho["phone"]])
+                    if not (match.id.isdigit() and record[zoho["last_name"]].strip()):
+                        raise ValueError
+                    found.append(match)
+            except (KeyError, TypeError, AttributeError, ValueError):
+                raise CrmError("Zoho's answer to the search was unreadable") from None
+        return _closest_people(words, email, account_id, found)
+
+    def fill_contact(self, contact_id: str, email: str | None, phone: str | None) -> FilledContact:
+        """Reads the contact again first, in case someone filled it in meanwhile."""
+        if not self._connected:
+            raise CrmError("not connected to Zoho; connect() must succeed first")
+        if not isinstance(contact_id, str) or not contact_id.isdigit():
+            raise CrmError(f"{contact_id!r} is not a Zoho record id")
+        zoho = self._names.fields[CONTACTS]
+        try:
+            answer = self._read(f"{CONTACTS}/{contact_id}", {}, "read the contact in Zoho")
+        except CrmSetupError as error:
+            # Not a setup error here: the account may already be saved.
+            raise CrmError(str(error)) from None
+        try:
+            (record,) = answer["data"]
+            if record["id"] != contact_id:
+                raise ValueError
+            # A field missing from the answer is an error, never "empty":
+            # Zoho may be hiding a value from this user.
+            new = {name: value for name, value in (("email", email), ("phone", phone))
+                   if _is_empty(record[zoho[name]]) and value is not None}
+            lead_source = record[self._names.read_only[CONTACTS]["lead_source"]]
+            if not (lead_source is None or isinstance(lead_source, str)):
+                raise ValueError
+        except (KeyError, TypeError, AttributeError, ValueError):
+            raise CrmError("Zoho's answer about the contact was unreadable") from None
+        if new:
+            self._save(CONTACTS, {zoho[name]: value for name, value in new.items()}, contact_id)
+        return FilledContact(tuple(new), None if _is_empty(lead_source) else lead_source)
+
     def _call(self, method: str, path: str, body: dict[str, Any]) -> str:
         """Send one record and return its Zoho id. An expired token is
         refreshed once."""
@@ -743,6 +894,8 @@ class ZohoCrm:
             code = answer.get("code") if isinstance(answer, dict) else None
             raise CrmError(f"Zoho refused the {module} record (HTTP {response.status_code}, {code})")
         item = data[0]
+        if item.get("code") == "DUPLICATE_DATA" and module == CONTACTS:
+            raise DuplicateContact()
         record_id = (item.get("details") or {}).get("id")
         if item.get("status") != "success" or not isinstance(record_id, str) or not record_id:
             raise CrmError(f"Zoho refused the {module} record ({item.get('code')})")
@@ -753,15 +906,11 @@ class ZohoCrm:
         if not isinstance(record, expected):
             raise TypeError(f"{action} needs a {expected.__name__}")
 
-    def _save(self, module: str, fields: dict[str, Any], existing_id: str | None,
-              upsert_on: str | None = None) -> str:
+    def _save(self, module: str, fields: dict[str, Any], existing_id: str | None) -> str:
         if existing_id is not None:
             if not isinstance(existing_id, str) or not existing_id.isdigit():
                 raise CrmError(f"{existing_id!r} is not a Zoho record id")
             return self._call("PUT", f"{module}/{existing_id}", {"data": [fields]})
-        if upsert_on is not None:
-            return self._call("POST", f"{module}/upsert",
-                              {"data": [fields], "duplicate_check_fields": [upsert_on]})
         return self._call("POST", module, {"data": [fields]})
 
     def save_account(self, account: Account, existing_id: str | None = None) -> str:
@@ -782,9 +931,9 @@ class ZohoCrm:
             fields[zoho["phone"]] = contact.phone
         if contact.account_id:
             fields[zoho["account"]] = {"id": contact.account_id}
-        # Email is unique in Zoho: the same email updates the same contact.
-        return self._save(CONTACTS, fields, existing_id,
-                          upsert_on=zoho["email"] if contact.email else None)
+        # A plain create, never Zoho's "upsert": that would overwrite whoever
+        # already has the email. Zoho refuses the duplicate instead.
+        return self._save(CONTACTS, fields, existing_id)
 
     def save_deal(self, deal: Deal, existing_id: str | None = None) -> str:
         self._check(deal, Deal, "save_deal")
@@ -795,6 +944,8 @@ class ZohoCrm:
             # existing one on, and sending it again would move it back.
             fields[zoho["pipeline"]] = self._names.pipeline
             fields[zoho["stage"]] = self._names.stage
+            if deal.lead_source:
+                fields[zoho["lead_source"]] = deal.lead_source
         if deal.account_id:
             fields[zoho["account"]] = {"id": deal.account_id}
         if deal.contact_id:

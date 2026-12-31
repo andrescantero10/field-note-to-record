@@ -1,11 +1,12 @@
 """Writer: turns a reviewed note into CRM records.
 
 This is the one module that calls the CRM adapter. find_accounts() looks for the
-note's customer; the note's author then picks one, or says it is new (the
-candidate store keeps the pick). For one note write_note() writes, in this order:
+note's customer and find_contacts() for its contact; the note's author then picks
+one, or says it is new (the candidate store keeps the pick). For one note write_note() writes, in this order:
 
     account   only for a new customer; an existing one is linked and left as it is
-    contact   always, linked to the account
+    contact   a new one is created, linked to the account; an existing one only
+              gets an email or a phone it does not have yet
     deal      only if at least one product was confirmed
     task      only if a follow-up was confirmed
 
@@ -13,7 +14,7 @@ Rules enforced here:
 
 - A note is written only when it is ready: nothing is still waiting for
   review, the account name and the contact name are confirmed, and the customer
-  is picked.
+  and the contact are picked.
 - Every CRM call is preceded by its own policy check. Writing is yellow in the
   policy table: the person who taps "write" must be the owner of the record,
   which is the note's author. Anyone else is refused, and the refusal is logged.
@@ -24,7 +25,7 @@ Rules enforced here:
 
 What is not sent: prices, promises, and the deal's products. They stay in the app.
 
-CrmError and CrmSetupError are imported here from the CRM adapter, and callers
+CrmError, CrmSetupError and DuplicateContact come from the CRM adapter, and callers
 that may not import the adapter themselves (the web API) take them from here.
 
 Known limit: the link is saved right after the CRM answers. If the app stopped
@@ -43,8 +44,17 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 
 from fieldnote.audit import AuditLog
-from fieldnote.candidates import Candidate, CandidateStore, FoundAccount, Note
-from fieldnote.crm import Account, Contact, CrmClient, CrmError, CrmSetupError, Deal, Task
+from fieldnote.candidates import Candidate, CandidateStore, ContactChoice, FoundAccount, FoundContact, Note
+from fieldnote.crm import (
+    Account,
+    Contact,
+    CrmClient,
+    CrmError,
+    CrmSetupError,
+    Deal,
+    DuplicateContact,
+    Task,
+)
 from fieldnote.policy import ActionRefused, ActionRequest, PolicyEngine
 
 ACTION = "crm.upsert"
@@ -54,6 +64,7 @@ WRITTEN = "written"                # sent to the CRM for the first time
 UPDATED = "updated"                # sent again because its content changed
 ALREADY_WRITTEN = "already written"  # nothing sent: the CRM already has it
 EXISTING = "existing customer"     # nothing sent: linked to an account that was there before
+EXISTING_CONTACT = "existing contact"  # the same for a contact
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS crm_links (
@@ -81,7 +92,7 @@ class NotReady(ValueError):
 class WrittenRecord:
     kind: str    # "account", "contact", "deal" or "task"
     crm_id: str
-    result: str  # WRITTEN, UPDATED, ALREADY_WRITTEN or EXISTING
+    result: str  # one of the words above; EXISTING_CONTACT may say what was filled in
 
 
 @dataclass(frozen=True)
@@ -98,6 +109,7 @@ def _fingerprint(record: object) -> str:
     """A short, fixed-length summary of a record's content. Two records have
     the same fingerprint only if their content is the same."""
     fields = asdict(record)
+    fields.pop("lead_source", None)  # sent only with a new deal, so never a reason to update
     if isinstance(fields.get("due_date"), date):
         fields["due_date"] = fields["due_date"].isoformat()
     text = json.dumps([type(record).__name__, fields], sort_keys=True)
@@ -127,7 +139,8 @@ class _Reviewed:
     task_due: str | None
 
 
-def _read_review(candidates: tuple[Candidate, ...], customer_known: bool) -> _Reviewed:
+def _read_review(candidates: tuple[Candidate, ...], customer_known: bool,
+                 contact_known: bool) -> _Reviewed:
     """Check that the note is ready and collect its confirmed values."""
     confirmed = {c.name: c.value for c in candidates if c.type == "field" and c.state == "confirmed"}
     pending = sum(1 for c in candidates if c.state == "pending")
@@ -141,6 +154,8 @@ def _read_review(candidates: tuple[Candidate, ...], customer_known: bool) -> _Re
         problems.append("the customer is not picked: find it in the CRM, or say it is new")
     if "contact.name" not in confirmed:
         problems.append("the contact name is not confirmed")
+    elif customer_known and not contact_known:  # the customer is picked first
+        problems.append("the contact is not picked: find the person in the CRM, or say it is new")
     if problems:
         raise NotReady(tuple(problems))
 
@@ -201,22 +216,40 @@ class Writer:
         """Look in the CRM for the note's customer. Reads only. text is what to
         look for: the account name, or other words if the name was misheard."""
         note = self._store.note_to_search(note_id, actor)
+        matches = self._search(note, actor, {"text": text}, lambda: self._crm.find_accounts(text))
+        found = tuple(FoundAccount(m.id, m.name, m.city) for m in matches)
+        self._store.save_account_search(note_id, found)
+        self._search_done(note, actor, found)
+        return found
+
+    def find_contacts(self, note_id: int, actor: str, text: str) -> tuple[FoundContact, ...]:
+        """Look in the CRM for the note's contact, by the words in text and by
+        the note's confirmed email. Reads only."""
+        note, email, account_id = self._store.contact_to_search(note_id, actor)
+        matches = self._search(note, actor, {"text": text, "looking_for": "contact"},
+                               lambda: self._crm.find_contacts(text, email, account_id))
+        found = tuple(FoundContact(m.id, m.name, m.company, m.email, m.phone) for m in matches)
+        self._store.save_contact_search(note_id, found)
+        self._search_done(note, actor, found)
+        return found
+
+    def _search(self, note: Note, actor: str, details: dict, look: Callable[[], tuple]) -> tuple:
+        """Policy check, then the search itself."""
         decision = self._policy.check(
             ActionRequest(SEARCH, requester=actor, record_owner=note.author,
-                          details={"note_id": note_id, "text": text})
+                          details={"note_id": note.id, **details})
         )
         if not decision.allowed:
             raise ActionRefused(decision)
         try:
-            matches = self._crm.find_accounts(text)
-        except (CrmError, ValueError):  # ValueError: nothing in text to search for
-            self._audit.append(actor, SEARCH, "failed", {"note_id": note_id})
+            return look()
+        except (CrmError, ValueError):  # ValueError: nothing in the text to search for
+            self._audit.append(actor, SEARCH, "failed", {"note_id": note.id})
             raise
-        found = tuple(FoundAccount(m.id, m.name, m.city) for m in matches)
-        self._store.save_account_search(note_id, found)
+
+    def _search_done(self, note: Note, actor: str, found: tuple) -> None:
         self._audit.append(actor, SEARCH, "succeeded",
-                           {"note_id": note_id, "found": [a.crm_id for a in found]})
-        return found
+                           {"note_id": note.id, "found": [f.crm_id for f in found]})
 
     def write_note(self, note_id: int, actor: str) -> WriteResult:
         """Write the note's confirmed records to the CRM and lock the note.
@@ -228,7 +261,10 @@ class Writer:
         note = self._store.get_note(note_id)
         choice = self._store.account_choice(note_id)
         created_before = self._link(note_id, "account") is not None
-        review = _read_review(self._store.candidates(note_id), choice is not None or created_before)
+        contact_choice = self._store.contact_choice(note_id)
+        review = _read_review(
+            self._store.candidates(note_id), choice is not None or created_before,
+            contact_choice is not None or self._link(note_id, "contact") is not None)
 
         written = []
         if created_before or choice.crm_id is None:
@@ -238,11 +274,7 @@ class Writer:
         else:
             account = WrittenRecord("account", choice.crm_id, EXISTING)
         written.append(account)
-        contact = self._write_one(
-            note, actor, "contact",
-            Contact(review.contact_name, email=review.email, phone=review.phone,
-                    account_id=account.crm_id),
-        )
+        contact, lead_source = self._write_contact(note, actor, review, contact_choice, account.crm_id)
         written.append(contact)
 
         deal_id = None
@@ -251,7 +283,7 @@ class Writer:
             name = f"{review.account_name} - {note.created_at[:10]}"
             deal = self._write_one(
                 note, actor, "deal",
-                Deal(name, account_id=account.crm_id, contact_id=contact.crm_id),
+                Deal(name, account_id=account.crm_id, contact_id=contact.crm_id, lead_source=lead_source),
             )
             written.append(deal)
             deal_id = deal.crm_id
@@ -264,7 +296,7 @@ class Writer:
         self._store.lock_note(note_id, actor)
         self._audit.append(
             actor, ACTION, "succeeded",
-            {"note_id": note_id, "written": [w.kind for w in written if w.result != EXISTING],
+            {"note_id": note_id, "written": [w.kind for w in written if w.result not in (EXISTING, EXISTING_CONTACT)],
              "note_locked": True},
         )
         return WriteResult(tuple(written), locked=True)
@@ -275,8 +307,31 @@ class Writer:
             "SELECT crm_id, payload_hash FROM crm_links WHERE note_id = ? AND kind = ?", (note_id, kind)
         ).fetchone()
 
-    def _write_one(self, note: Note, actor: str, kind: str, record: object) -> WrittenRecord:
-        """Policy check, then at most one CRM call, then remember the link."""
+    def _write_contact(self, note: Note, actor: str, review: _Reviewed, choice: ContactChoice | None,
+                       account_id: str) -> tuple[WrittenRecord, str | None]:
+        """The contact's record, and the lead source its new deal should copy."""
+        if self._link(note.id, "contact") is not None or choice.crm_id is None:
+            contact = Contact(review.contact_name, email=review.email, phone=review.phone, account_id=account_id)
+            record = self._write_one(note, actor, "contact", contact)
+            if not note.locked:
+                self._store.contact_was_created(note.id, review.contact_name, record.crm_id, actor)
+            return record, None
+
+        self._require_allowed(note, actor, "contact")
+        if note.locked:  # already done; nothing to read or fill in again
+            return WrittenRecord("contact", choice.crm_id, EXISTING_CONTACT), None
+        try:
+            done = self._crm.fill_contact(choice.crm_id, review.email, review.phone)
+        except CrmError:
+            self._audit.append(actor, ACTION, "failed", {"note_id": note.id, "kind": "contact"})
+            raise
+        result = EXISTING_CONTACT
+        if done.filled:
+            result += ", filled in " + " and ".join(done.filled)
+        return self._done(note, actor, "contact", choice.crm_id, result), done.lead_source
+
+    def _require_allowed(self, note: Note, actor: str, kind: str) -> None:
+        """The policy check before one record is written."""
         # The tap on "write" is the confirmation, so approved_by is the actor.
         # The policy allows it only if the actor is the record owner.
         decision = self._policy.check(
@@ -285,6 +340,10 @@ class Writer:
         )
         if not decision.allowed:
             raise ActionRefused(decision)
+
+    def _write_one(self, note: Note, actor: str, kind: str, record: object) -> WrittenRecord:
+        """Policy check, then at most one CRM call, then remember the link."""
+        self._require_allowed(note, actor, kind)
 
         fingerprint = _fingerprint(record)
         link = self._link(note.id, kind)

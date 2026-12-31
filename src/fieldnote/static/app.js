@@ -28,6 +28,9 @@ let quotes = [];        // the open note's quotes, as the server sent them
 let found = null;       // the customers the last search found; null: not searched yet
 let foundFor = "";      // the note and account name that search belongs to
 let changing = false;   // the customer is picked, but he wants to pick again
+let people = null;      // the same three for the contact
+let peopleFor = "";
+let changingContact = false;
 
 function byId(id) {
   return document.getElementById(id);
@@ -176,6 +179,30 @@ async function pickCustomer(crmId) {
   await openNote(view.note.id);
 }
 
+// The same two steps for the contact.
+async function findContact() {
+  byId("find-contact").disabled = true;
+  say("Looking in the CRM...");
+  const answer = await call("POST", "/notes/" + view.note.id + "/contacts/search",
+                            {text: byId("contact-text").value});
+  byId("find-contact").disabled = false;
+  say(answer.ok ? "" : answer.data.detail);
+  if (!answer.ok) return;
+  people = answer.data.contacts;
+  draw();
+}
+
+async function pickContact(crmId) {
+  const answer = await call("POST", "/notes/" + view.note.id + "/contact", {crm_id: crmId});
+  if (!answer.ok) {
+    say(answer.data.detail);
+    return;
+  }
+  say("");
+  changingContact = false;
+  await openNote(view.note.id);
+}
+
 // The quotes of a written note. Every figure in them comes from the server's
 // pricing engine; the page only shows the text it receives.
 async function loadQuotes() {
@@ -288,19 +315,21 @@ function draw() {
   byId("confirm-all").hidden =
     view.note.locked || !view.candidates.some((c) => c.state === "pending");
   drawCustomer();
-  // Offered once nothing is left to review and the customer is picked. The
-  // server still checks everything.
+  drawContact();
+  // Offered once nothing is left to review and the customer and the contact are
+  // picked. The server still checks everything.
   byId("write-crm").hidden = view.note.locked || view.candidates.length === 0
     || view.candidates.some((c) => c.state === "pending")
-    || (confirmedAccount() !== null && (view.account_choice === null || changing));
+    || (confirmed("account.name") !== null && (view.account_choice === null || changing))
+    || (confirmed("contact.name") !== null && (view.contact_choice === null || changingContact));
   byId("quote-area").hidden = !view.note.locked;
   drawQuotes();
   byId("candidates").replaceChildren(...view.candidates.map(drawCandidate));
 }
 
-// The confirmed account name, or null if it is not confirmed.
-function confirmedAccount() {
-  const c = view.candidates.find((c) => c.name === "account.name" && c.state === "confirmed");
+// The confirmed value of a field, or null if it is not confirmed.
+function confirmed(field) {
+  const c = view.candidates.find((c) => c.name === field && c.state === "confirmed");
   return c ? c.value : null;
 }
 
@@ -311,7 +340,7 @@ function withCity(account) {
 
 // Which customer the note is about: the one picked, or a search to pick from.
 function drawCustomer() {
-  const name = confirmedAccount();
+  const name = confirmed("account.name");
   byId("customer-area").hidden = view.note.locked || name === null;
   if (byId("customer-area").hidden) return;
 
@@ -354,6 +383,81 @@ function drawCustomer() {
   }
   list.append(makeButton("New customer: " + name, "", () => pickCustomer(null)));
   box.append(list);
+}
+
+// Which person the note is about. Asked after the customer, and once the name
+// and the email are decided, because the search uses both.
+function drawContact() {
+  const name = confirmed("contact.name");
+  const email = confirmed("contact.email");
+  const undecided = view.candidates.some((c) => c.name === "contact.email" && c.state === "pending");
+  byId("contact-area").hidden = view.note.locked || name === null || undecided
+    || view.account_choice === null || changing;
+  if (byId("contact-area").hidden) return;
+
+  const key = JSON.stringify([view.note.id, name, email, view.account_choice.crm_id]);
+  if (key !== peopleFor) {
+    peopleFor = key;
+    people = null;
+    changingContact = false;
+    byId("contact-text").value = name;
+  }
+
+  const choice = view.contact_choice;
+  const picked = choice !== null && !changingContact;
+  byId("contact-search").hidden = picked;
+  const box = byId("contact-result");
+  box.replaceChildren();
+  if (picked) {
+    box.append(make("div", "value", choice.name));
+    if (choice.created) {
+      box.append(make("div", "reason", "Created in the CRM."));
+      return;
+    }
+    if (choice.crm_id === null) {
+      box.append(make("div", "reason", "New contact: it will be created."));
+    } else {
+      box.append(make("div", "reason", aboutPerson(choice)));
+      box.append(make("div", "reason", "Already in the CRM: the name and the company will not be changed."));
+      for (const line of compared("Email", email, choice.email)) box.append(line);
+      for (const line of compared("Phone", confirmed("contact.phone"), choice.phone)) box.append(line);
+    }
+    box.append(makeButton("Change", "", () => {
+      changingContact = true;
+      draw();
+    }));
+    return;
+  }
+
+  if (people === null) return;
+  box.append(make("p", "hint", people.length === 0
+    ? "Nobody with that email or a similar name. Try another word before adding a new contact."
+    : "Tap the right person. Not here? Try another word before adding a new contact."));
+  const list = make("div", "customers");
+  for (const p of people) {
+    list.append(makeButton(p.name + " - " + aboutPerson(p), "", () => pickContact(p.crm_id)));
+  }
+  list.append(makeButton("New contact: " + name, "", () => pickContact(null)));
+  box.append(list);
+}
+
+// The company and the email tell two people with one name apart.
+function aboutPerson(p) {
+  return (p.company || "no company") + ", " + (p.email || "no email");
+}
+
+// What will happen to one detail of an existing contact. The server never
+// overwrites one; this only says so. Returns no line if there is nothing to say.
+function compared(label, inNote, inCrm) {
+  const plain = (text) => text.toLowerCase().replace(/[\s().-]/g, "");
+  if (inNote === null) return [];
+  if (inCrm === null || !inCrm.trim()) {
+    return [make("div", "reason", label + " " + inNote + " will be added.")];
+  }
+  if (label === "Email" ? inNote.trim().toLowerCase() === inCrm.trim().toLowerCase()
+                        : plain(inNote) === plain(inCrm)) return [];
+  return [make("div", "warnline", label + " is different: the CRM keeps " + inCrm
+               + ". The note says " + inNote + ".")];
 }
 
 // Show the note, with the words of the selected suggestion highlighted.
@@ -526,6 +630,7 @@ async function start() {
   byId("confirm-all").addEventListener("click", confirmAll);
   byId("write-crm").addEventListener("click", writeToCrm);
   byId("find-customer").addEventListener("click", findCustomer);
+  byId("find-contact").addEventListener("click", findContact);
   byId("draft-quote").addEventListener("click", draftQuote);
   byId("new-note").addEventListener("click", newNote);
   setUpDictation();
