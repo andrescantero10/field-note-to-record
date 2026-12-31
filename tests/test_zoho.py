@@ -6,6 +6,7 @@ documentation says Zoho answers. Nothing here touches the network.
 
 import importlib.util
 import json
+import re
 from datetime import date
 
 import httpx2
@@ -16,6 +17,7 @@ from fieldnote.candidates import CandidateStore
 from fieldnote.crm import (
     NAMES_PATH,
     Account,
+    AccountMatch,
     Contact,
     CrmError,
     CrmSetupError,
@@ -54,7 +56,8 @@ def layout(layout_id, *fields, name="Standard", status="active"):
 def standard_layouts():
     """Zoho's setup as the app expects it, with a few fields the app does not use."""
     return {
-        "Accounts": [layout("71", field("Account_Name", True), field("Website"), field("Owner", True))],
+        "Accounts": [layout("71", field("Account_Name", True), field("Website"), field("Owner", True),
+                            field("Billing_City"), field("Shipping_City"))],
         "Contacts": [layout("72", field("First_Name"), field("Last_Name", True), field("Email"),
                             field("Phone"), field("Account_Name"))],
         "Deals": [layout("73", field("Deal_Name", True), field("Pipeline", True), field("Stage", True),
@@ -83,6 +86,8 @@ class FakeZoho:
         self.down = False
         self.layouts = standard_layouts()
         self.pipelines = {"73": [pipeline(name, *stages) for name, stages in PIPELINES.items()]}
+        self.accounts = []      # what a search can find
+        self.refuse_search = None    # (HTTP status, Zoho error code) for a search
         self.refuse_settings = None  # (HTTP status, Zoho error code) for the setup questions
 
     def __call__(self, request):
@@ -98,6 +103,8 @@ class FakeZoho:
                                                        "type": self.org_type}]})
         if request.url.path.startswith(SETTINGS):
             return self.settings(request)
+        if request.url.path.endswith("/search"):
+            return self.search(request)
         if self.expire_next:
             self.expire_next -= 1
             return httpx2.Response(401, json={"code": "INVALID_TOKEN", "status": "error"})
@@ -116,6 +123,18 @@ class FakeZoho:
             "code": "SUCCESS", "status": "success", "action": action, "message": "record added",
             "details": {"id": str(self.next_id), "Created_Time": "2026-12-05T10:00:00-05:00"},
         }]})
+
+    def search(self, request):
+        assert request.method == "GET" and request.url.path == "/crm/v8/Accounts/search"
+        if self.refuse_search:
+            status, code = self.refuse_search
+            return httpx2.Response(status, json={"code": code, "status": "error"})
+        query = dict(request.url.params)
+        # Zoho: "When using the equals operator in the Search API, it behaves like contains".
+        word = re.fullmatch(r"\(Account_Name:equals:([^\W_]+)\)", query["criteria"]).group(1)
+        assert query["fields"] == "Account_Name,Shipping_City,Billing_City"
+        found = [a for a in self.accounts if word.lower() in a["Account_Name"].lower()]
+        return httpx2.Response(200, json={"data": found, "info": {}}) if found else httpx2.Response(204)
 
     def settings(self, request):
         assert request.method == "GET"  # the app only ever reads the setup
@@ -160,7 +179,7 @@ class FakeZoho:
         """(method, path, body) of every call to the records API."""
         return [(r.method, r.url.path, json.loads(r.content)) for r in self.requests
                 if r.url.path.startswith("/crm/v8/") and r.url.path != "/crm/v8/org"
-                and not r.url.path.startswith(SETTINGS)]
+                and not r.url.path.startswith(SETTINGS) and not r.url.path.endswith("/search")]
 
 
 def make_client(zoho, allowed_org_id=ORG_ID, names=None):
@@ -384,6 +403,7 @@ def test_a_new_name_in_the_file_is_the_name_sent(zoho, tmp_path):
     ids = {"Accounts": "71", "Contacts": "72", "Deals": "73", "Tasks": "74"}
     zoho.layouts = {module: [layout(ids[module], *map(field, fields.values()))]
                     for module, fields in renamed["fields"].items()}
+    zoho.layouts["Accounts"][0]["sections"][0]["fields"] += [field("Billing_City"), field("Shipping_City")]
     client = make_client(zoho, names=load_zoho_names(write_names(tmp_path, renamed)))
     client.connect()
 
@@ -451,6 +471,9 @@ def _with(value, *path):
     _with("Stage", "fields", "Deals", "name"),      # two of our values in one Zoho field
     _with("Deal Name", "fields", "Deals", "name"),  # a label, not the name Zoho's API uses
     _with("Sales", "new_deal"),
+    _with({}, "read_only"),
+    _with({"Accounts": {"shipping_city": "Shipping_City", "billing_city": "Total_Cost"}}, "read_only"),
+    _with({"Accounts": {"shipping_city": "Shipping_City"}}, "read_only"),
     _with([], "fields"),
 ])
 def test_a_names_file_with_a_mistake_is_refused(tmp_path, change):
@@ -533,6 +556,18 @@ def test_any_missing_field_stops_the_write(zoho, module, name):
     assert refused_setup(zoho) == f"Zoho no longer has the field {name} on {module}"
 
 
+@pytest.mark.parametrize("name", ["Billing_City", "Shipping_City"])
+def test_a_missing_field_the_app_only_reads_stops_the_write_too(zoho, name):
+    drop_field(zoho, "Accounts", name)
+    assert refused_setup(zoho) == f"Zoho no longer has the field {name} on Accounts"
+
+
+def test_a_field_the_app_only_reads_may_not_be_required(zoho):
+    drop_field(zoho, "Accounts", "Billing_City")
+    add_field(zoho, "Accounts", field("Billing_City", True))
+    assert "requires Billing_City on Accounts" in refused_setup(zoho)
+
+
 def test_a_field_moved_to_the_unused_section_counts_as_missing(zoho):
     drop_field(zoho, "Contacts", "Phone")
     zoho.layouts["Contacts"][0]["sections"].append({"type": "unused", "fields": [field("Phone")]})
@@ -605,7 +640,8 @@ def test_the_setup_script_asks_for_what_the_check_needs():
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
     scopes = script.SCOPES.split(",")
-    assert {"ZohoCRM.settings.layouts.READ", "ZohoCRM.settings.pipeline.READ"} <= set(scopes)
+    assert {"ZohoCRM.settings.layouts.READ", "ZohoCRM.settings.pipeline.READ",
+            "ZohoSearch.securesearch.READ"} <= set(scopes)
     # Outside the four kinds of record it writes, the app may only read.
     assert all(s.endswith(".READ") for s in scopes if not s.startswith("ZohoCRM.modules."))
     assert not any("DELETE" in s or s.endswith(".ALL") for s in scopes)
@@ -647,6 +683,77 @@ def test_an_unreachable_zoho_during_the_check_is_an_error_without_secrets(zoho):
     with pytest.raises(CrmError) as caught:
         client.connect()
     assert "access-token-1" not in str(caught.value) and caught.value.__suppress_context__
+
+
+# --- Finding an account -------------------------------------------------------------------------
+
+
+def zoho_account(number, name, shipping=None, billing=None):
+    return {"id": str(number), "Account_Name": name, "Shipping_City": shipping, "Billing_City": billing}
+
+
+def test_find_accounts_shows_name_and_city_closest_first(crm, zoho):
+    zoho.accounts = [
+        zoho_account(501, "Harbor Packaging", "Tampa"),
+        zoho_account(502, "Bayside Packaging", "Boca Raton", "Miami"),   # the site, not the head office
+        zoho_account(503, "Bayside Packaging", None, "Jupiter"),
+        zoho_account(504, "Northgate Foods"),
+    ]
+    assert crm.find_accounts("Bayside Packaging LLC") == (
+        AccountMatch("502", "Bayside Packaging", "Boca Raton"),
+        AccountMatch("503", "Bayside Packaging", "Jupiter"),
+        AccountMatch("501", "Harbor Packaging", "Tampa"),
+    )
+    assert zoho.record_calls() == []  # a search saves nothing
+
+
+def test_nothing_found_is_an_empty_answer(crm):
+    assert crm.find_accounts("Bayside") == ()
+
+
+def test_a_name_cannot_change_the_search_itself(crm, zoho):
+    # The fake refuses any search that is not one plain word.
+    zoho.accounts = [zoho_account(501, "Bayside Packaging")]
+    assert len(crm.find_accounts("Bayside)or(Account_Name:not_equal:x")) == 1
+    asked = [dict(r.url.params)["criteria"] for r in zoho.requests if r.url.path.endswith("/search")]
+    assert asked[0] == "(Account_Name:equals:bayside)" and len(asked) <= 4
+
+
+def test_a_search_before_connect_asks_nothing(zoho):
+    with pytest.raises(CrmError, match="not connected"):
+        make_client(zoho).find_accounts("Bayside")
+    assert zoho.requests == []
+
+
+@pytest.mark.parametrize("status, code", [(401, "OAUTH_SCOPE_MISMATCH"), (403, "NO_PERMISSION")])
+def test_a_token_that_may_not_search_says_what_to_do(crm, zoho, status, code):
+    zoho.refuse_search = (status, code)
+    with pytest.raises(CrmSetupError, match="scripts/zoho_connect.py") as caught:
+        crm.find_accounts("Bayside")
+    assert code in str(caught.value)
+
+
+@pytest.mark.parametrize("status", [400, 500])
+def test_a_failed_search_is_never_taken_as_nothing_found(crm, zoho, status):
+    # "Nothing found" would lead straight to a duplicate customer.
+    zoho.refuse_search = (status, "INTERNAL_ERROR")
+    with pytest.raises(CrmError, match=f"HTTP {status}"):
+        crm.find_accounts("Bayside")
+
+
+@pytest.mark.parametrize("account", [{}, {"id": 501, "Account_Name": "Bayside"},
+                                     {"id": "x1", "Account_Name": "Bayside"},
+                                     {"id": "501", "Account_Name": None}])
+def test_an_unreadable_search_answer_is_an_error(zoho, account):
+    def odd(request):
+        if str(request.url.path).endswith("/search"):
+            return httpx2.Response(200, json={"data": [account]})
+        return zoho(request)
+    client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
+                     allowed_org_id=ORG_ID, http=httpx2.Client(transport=httpx2.MockTransport(odd)))
+    client.connect()
+    with pytest.raises(CrmError, match="unreadable"):
+        client.find_accounts("Bayside")
 
 
 # --- When Zoho says no -------------------------------------------------------------------------
@@ -750,6 +857,9 @@ def test_the_writer_sends_a_reviewed_note_to_zoho_once(crm, zoho, tmp_path):
             for c in store.candidates(note.id):
                 if c.state == "pending":
                     store.confirm(c.id, "sales_rep")
+            zoho.accounts = [zoho_account(777, "Northgate Foods", "Tampa")]
+            assert [m.crm_id for m in writer.find_accounts(note.id, "sales_rep", "Northgate")] == ["777"]
+            store.choose_account(note.id, "sales_rep", None)  # another site: a new customer
 
             first = writer.write_note(note.id, "sales_rep")
             again = writer.write_note(note.id, "sales_rep")

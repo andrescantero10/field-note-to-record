@@ -25,6 +25,9 @@ let products = [];      // [{id, name}] for the "pick a product" list
 let selectedId = null;  // the suggestion whose words are highlighted in the note
 let editingId = null;   // the suggestion being edited
 let quotes = [];        // the open note's quotes, as the server sent them
+let found = null;       // the customers the last search found; null: not searched yet
+let foundFor = "";      // the note and account name that search belongs to
+let changing = false;   // the customer is picked, but he wants to pick again
 
 function byId(id) {
   return document.getElementById(id);
@@ -147,6 +150,32 @@ async function writeToCrm() {
   say("Written to the CRM: " + kinds.join(", ") + ".");
 }
 
+// Look for the note's customer in the CRM. This only reads.
+async function findCustomer() {
+  byId("find-customer").disabled = true;
+  say("Looking in the CRM...");
+  const answer = await call("POST", "/notes/" + view.note.id + "/accounts/search",
+                            {text: byId("customer-text").value});
+  byId("find-customer").disabled = false;
+  say(answer.ok ? "" : answer.data.detail);
+  if (!answer.ok) return;
+  found = answer.data.accounts;
+  draw();
+}
+
+// Save which customer the note is about. crmId null: a new one. Called only
+// when a person taps a button; the page never picks, not even a single match.
+async function pickCustomer(crmId) {
+  const answer = await call("POST", "/notes/" + view.note.id + "/account", {crm_id: crmId});
+  if (!answer.ok) {
+    say(answer.data.detail);
+    return;
+  }
+  say("");
+  changing = false;
+  await openNote(view.note.id);
+}
+
 // The quotes of a written note. Every figure in them comes from the server's
 // pricing engine; the page only shows the text it receives.
 async function loadQuotes() {
@@ -258,12 +287,73 @@ function draw() {
   byId("retry").hidden = view.candidates.length > 0 || view.note.locked;
   byId("confirm-all").hidden =
     view.note.locked || !view.candidates.some((c) => c.state === "pending");
-  // Offered once nothing is left to review. The server still checks everything.
+  drawCustomer();
+  // Offered once nothing is left to review and the customer is picked. The
+  // server still checks everything.
   byId("write-crm").hidden = view.note.locked || view.candidates.length === 0
-    || view.candidates.some((c) => c.state === "pending");
+    || view.candidates.some((c) => c.state === "pending")
+    || (confirmedAccount() !== null && (view.account_choice === null || changing));
   byId("quote-area").hidden = !view.note.locked;
   drawQuotes();
   byId("candidates").replaceChildren(...view.candidates.map(drawCandidate));
+}
+
+// The confirmed account name, or null if it is not confirmed.
+function confirmedAccount() {
+  const c = view.candidates.find((c) => c.name === "account.name" && c.state === "confirmed");
+  return c ? c.value : null;
+}
+
+// The city tells two sites of one company apart.
+function withCity(account) {
+  return account.name + (account.city ? " - " + account.city : "");
+}
+
+// Which customer the note is about: the one picked, or a search to pick from.
+function drawCustomer() {
+  const name = confirmedAccount();
+  byId("customer-area").hidden = view.note.locked || name === null;
+  if (byId("customer-area").hidden) return;
+
+  // Another note, or another name: the old search does not count.
+  const key = view.note.id + " " + name;
+  if (key !== foundFor) {
+    foundFor = key;
+    found = null;
+    changing = false;
+    byId("customer-text").value = name;
+  }
+
+  const choice = view.account_choice;
+  const picked = choice !== null && !changing;
+  byId("customer-search").hidden = picked;
+  const box = byId("customer-result");
+  box.replaceChildren();
+  if (picked) {
+    box.append(make("div", "value", withCity(choice)));
+    const what = choice.created ? "Created in the CRM."
+      : choice.crm_id === null ? "New customer: it will be created."
+      : "Already in the CRM: it will be linked and not changed.";
+    box.append(make("div", "reason", what));
+    if (!choice.created) {
+      box.append(makeButton("Change", "", () => {
+        changing = true;
+        draw();
+      }));
+    }
+    return;
+  }
+
+  if (found === null) return;
+  box.append(make("p", "hint", found.length === 0
+    ? "No customer with a similar name. Try another word before adding a new one."
+    : "Tap the right one. Not here? Try another word before adding a new one."));
+  const list = make("div", "customers");
+  for (const a of found) {
+    list.append(makeButton(withCity(a), "", () => pickCustomer(a.crm_id)));
+  }
+  list.append(makeButton("New customer: " + name, "", () => pickCustomer(null)));
+  box.append(list);
 }
 
 // Show the note, with the words of the selected suggestion highlighted.
@@ -435,6 +525,7 @@ async function start() {
   byId("retry").addEventListener("click", tryAgain);
   byId("confirm-all").addEventListener("click", confirmAll);
   byId("write-crm").addEventListener("click", writeToCrm);
+  byId("find-customer").addEventListener("click", findCustomer);
   byId("draft-quote").addEventListener("click", draftQuote);
   byId("new-note").addEventListener("click", newNote);
   setUpDictation();

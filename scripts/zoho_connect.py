@@ -39,11 +39,13 @@ ENV_FILE = ROOT / ".env"
 
 # Create, read and update records in the four modules the app writes. Read the
 # org, and read how Zoho is set up (layouts with their fields, and pipelines),
-# to check both before a write. No delete permission, and nothing else.
+# to check both before a write. Search, to find a customer before creating
+# one. No delete permission, and nothing else.
 SCOPES = ",".join(
     [f"ZohoCRM.modules.{m}.{op}" for m in ("accounts", "contacts", "deals", "tasks")
      for op in ("CREATE", "READ", "UPDATE")]
-    + ["ZohoCRM.org.READ", "ZohoCRM.settings.layouts.READ", "ZohoCRM.settings.pipeline.READ"]
+    + ["ZohoCRM.org.READ", "ZohoCRM.settings.layouts.READ", "ZohoCRM.settings.pipeline.READ",
+       "ZohoSearch.securesearch.READ"]
 )
 
 

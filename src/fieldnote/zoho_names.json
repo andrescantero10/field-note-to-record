@@ -27,5 +27,11 @@
       "deal": "What_Id",
       "contact": "Who_Id"
     }
+  },
+  "read_only": {
+    "Accounts": {
+      "shipping_city": "Shipping_City",
+      "billing_city": "Billing_City"
+    }
   }
 }

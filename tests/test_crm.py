@@ -15,6 +15,7 @@ from hypothesis import strategies as st
 
 from fieldnote import crm, main
 from fieldnote.crm import (
+    AccountMatch,
     Account,
     Contact,
     CrmClient,
@@ -51,8 +52,9 @@ def public_methods(cls):
     return {name for name, value in inspect.getmembers(cls, callable) if not name.startswith("_")}
 
 
-def test_the_client_has_exactly_four_actions():
-    assert public_methods(CrmClient) == {"save_account", "save_contact", "save_deal", "create_task"}
+def test_the_client_has_exactly_four_writes_and_one_search():
+    assert public_methods(CrmClient) == {"save_account", "save_contact", "save_deal", "create_task",
+                                         "find_accounts"}
 
 
 def test_the_mock_adds_only_ways_to_look_at_what_it_holds():
@@ -441,3 +443,60 @@ def test_the_app_refuses_to_start_in_a_mode_it_cannot_run(tmp_path, mode, error)
 def test_the_app_starts_in_mock_mode(tmp_path):
     settings_ = {"LLM_PROVIDER": "fake", "DATABASE_PATH": str(tmp_path / "x.db"), "ZOHO_MODE": "mock"}
     assert main.build_app(settings_, main.ROOT) is not None
+
+
+# --- Finding an account by its name ------------------------------------------------------
+
+
+def found_names(mock, text):
+    return [match.name for match in mock.find_accounts(text)]
+
+
+def test_accounts_are_found_by_any_word_of_the_name_closest_first(mock):
+    for name in ("Harbor Packaging", "Bayside Marina", "Bayside Packaging LLC", "Northgate Foods"):
+        mock.save_account(Account(name))
+    mock.save_contact(Contact("Bayside Bob"))  # a contact is not an account
+
+    assert found_names(mock, "Bayside Packaging, Inc.") == [
+        "Bayside Packaging LLC", "Bayside Marina", "Harbor Packaging"]
+    assert found_names(mock, "BAYSIDE") == ["Bayside Marina", "Bayside Packaging LLC"]
+    assert found_names(mock, "Zenith") == []
+
+
+def test_a_match_carries_the_id_of_the_account(mock):
+    account_id = mock.save_account(Account("Bayside Packaging"))
+    (match,) = mock.find_accounts("bayside")
+    assert match == AccountMatch(account_id, "Bayside Packaging", None)
+
+
+def test_words_that_say_nothing_are_not_searched(mock):
+    for name in ("The Acme Company LLC", "Zenith Tools LLC", "The Harbor Co"):
+        mock.save_account(Account(name))
+    assert found_names(mock, "The Harbor Company, LLC") == ["The Harbor Co"]
+    assert found_names(mock, "The Company") == ["The Acme Company LLC", "The Harbor Co"]  # nothing else to go on
+
+
+@pytest.mark.parametrize("text", ["", "  ", "?!", "(:)", "a", "' -- %"])
+def test_a_search_with_no_real_word_is_refused(mock, text):
+    mock.save_account(Account("Bayside Packaging"))
+    with pytest.raises(ValueError, match="two letters"):
+        mock.find_accounts(text)
+
+
+def test_at_most_ten_accounts_are_offered(mock):
+    for i in range(12):
+        mock.save_account(Account(f"Bayside {i:02}"))
+    mock.save_account(Account("Bayside Zebra"))
+    found = found_names(mock, "Bayside Zebra")
+    assert len(found) == 10 and found[0] == "Bayside Zebra"
+
+
+def test_searching_changes_nothing_and_can_fail_like_any_call(mock):
+    mock.save_account(Account("Bayside Packaging"))
+    before = mock.records("Accounts")
+    mock.find_accounts("Bayside")
+    mock.fail_next = 1
+    with pytest.raises(CrmError):
+        mock.find_accounts("Bayside")
+    assert mock.records("Accounts") == before
+    assert mock.calls == ["save_account", "find_accounts", "find_accounts"]

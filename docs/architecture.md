@@ -51,7 +51,7 @@ file and fails the build if a module imports something it may not.
 |---|---|---|
 | `llm.py` | Call a model (the only module with a model SDK) | Be called with a price; the request carries product ids and names only |
 | `crm.py` | Talk to the CRM (the only CRM adapter, and the only module besides `llm.py` with an HTTP library) | Check policy itself; talk to any Zoho org but the allowed one, or to a production org; send a token anywhere but Zoho's own servers |
-| `writer.py` | Call the CRM adapter, after a policy check for each record | Write a note that is not fully reviewed |
+| `writer.py` | Call the CRM adapter, after a policy check for each record | Write a note that is not fully reviewed or whose customer is not picked; change a customer that was already in the CRM |
 | `api.py` | Hand requests to the store, extraction and writer | Import the CRM adapter, or hold rules of its own |
 | `pricing.py` | Produce every figure, from `data/catalog.csv` only | Use anything the model returned |
 | `validation.py` | Read the catalog file and recalculate a quote | Import any other project module; the pricing engine may not import it either |
@@ -80,9 +80,16 @@ sequenceDiagram
     API->>Store: save suggestions: pending or "not stated"
     Rep->>API: confirm / reject / edit, one by one or "confirm all"
     Note over Store: promises, low-confidence and edited values<br/>are never confirmed in bulk
+    Rep->>API: POST /notes/{id}/accounts/search ("Find in CRM")
+    API->>W: look for the customer
+    W->>W: policy check (crm.search, green)
+    W->>CRM: search by name (reads only)
+    Rep->>API: POST /notes/{id}/account (one of those found, or "new")
+    API->>Store: save the pick (crm.choose_account, green)
     Rep->>API: POST /notes/{id}/write ("Write to CRM")
     API->>W: write this note, as this user
-    W->>W: refuse if anything is still pending
+    W->>W: refuse if anything is pending or no customer is picked
+    Note over W: an existing customer is linked, never sent
     loop account, contact, deal, task
         W->>W: policy check (crm.upsert, yellow: author only)
         W->>CRM: save once; remember the CRM id
@@ -98,12 +105,13 @@ model returns can change it (FR-39). An action type missing from the table is re
 
 | Color | Meaning | Action types |
 |---|---|---|
-| Green | Runs and is logged | `note.submit`, `extraction.run`, `candidate.edit`, `candidate.reject`, `candidate.confirm`, `quote.draft`, `quote.validate`, `quote.request_approval`, `audit.export` |
+| Green | Runs and is logged | `note.submit`, `extraction.run`, `candidate.edit`, `candidate.reject`, `candidate.confirm`, `crm.search`, `crm.choose_account`, `quote.draft`, `quote.validate`, `quote.request_approval`, `audit.export` |
 | Yellow | The owner of the record must be the one confirming | `crm.upsert`, `quote.release` |
 | Red | A different, named person must approve; self-approval is refused and logged (FR-37) | `quote.release_discounted`, `quote.decline_discounted` (approver: owner) |
 
 On top of the table, the candidate store has one rule of its own: only the
-person who wrote a note may confirm, reject or edit its suggestions.
+person who wrote a note may confirm, reject or edit its suggestions, or search
+for and pick its customer.
 
 ## The life of one suggestion
 
@@ -154,6 +162,8 @@ Everything is in one SQLite file (`DATABASE_PATH`, default `fieldnote.db`).
 | `audit_events` | Every decision and outcome, with actor and time | Triggers block update and delete; SHA-256 hash chain detects edits (`verify()`) |
 | `notes` | The note text, author, time | Triggers block update and delete |
 | `candidates` | Each suggestion: original value, span, confidence, current value, state | Triggers block changing the original or any row of a locked note |
+| `account_searches` | What the last customer search of each note found | Replaced by the next search; a pick must be one of these |
+| `account_choices` | The customer picked for each note, and by whom | Triggers block any change once the note is locked |
 | `note_locks` | Which notes are written and frozen | Triggers block removing a lock |
 | `crm_links` | Which CRM record each note produced | One row per note and record kind, so nothing is written twice |
 | `mock_crm_records` | The pretend CRM | One contact per email, enforced by a unique index |

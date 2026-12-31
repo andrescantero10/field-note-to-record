@@ -93,6 +93,8 @@ class App:
         for c in self.store.candidates(note.id):
             if c.state == "pending" and not (c.type == "item" and c.product_id is None):
                 self.store.confirm(c.id, author)
+        self.store.save_account_search(note.id, ())
+        self.store.choose_account(note.id, author, None)  # a new customer
         if write:
             self.writer.write_note(note.id, author)
         return note.id

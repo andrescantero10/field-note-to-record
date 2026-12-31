@@ -1,8 +1,9 @@
 """CRM adapter: the only module that will talk to Zoho CRM.
 
-It offers four actions and no others:
+It offers four actions that write, and one that only looks:
 
     save_account    save_contact    save_deal    create_task
+    find_accounts
 
 There is deliberately no action for quotes or invoices, none that sends
 anything to a customer, and none that deletes a record.
@@ -10,7 +11,7 @@ anything to a customer, and none that deletes a record.
 This module does not check the policy. The module that calls it must do that
 first, and tests/test_boundaries.py limits which modules may import this one.
 
-Two clients share the same four actions:
+Two clients share the same actions:
 
     MockCrm   a pretend CRM kept in the local database. The default.
     ZohoCrm   the real Zoho CRM REST API (v8), for a Zoho test org.
@@ -30,8 +31,9 @@ The mock copies the real CRM where it matters for our code:
 - A contact's email is unique. Saving a contact whose email already exists
   updates that contact instead of making a second one.
 - Accounts and deals have no unique field. Saving the same one twice without
-  an id makes two records. Preventing that is the caller's job: it must
-  remember the id it got back and pass it as existing_id the next time.
+  an id makes two records. Preventing that is the caller's job: it must look
+  for the account first, remember the id it got back, and pass it as
+  existing_id the next time.
 - A link to another record (a contact's account, a deal's contact) must point
   at a real record of the right kind.
 """
@@ -134,7 +136,47 @@ class Task:
         _optional_text("contact_id", self.contact_id)
 
 
-# --- The four actions ----------------------------------------------------------------------
+# --- Finding an account by its name -------------------------------------------------------
+
+MAX_MATCHES = 10
+MAX_SEARCH_WORDS = 4
+
+# Words that say nothing about which company it is.
+_COMMON_WORDS = {"the", "and", "of", "inc", "llc", "ltd", "co", "corp", "company",
+                 "corporation", "incorporated", "limited"}
+
+
+@dataclass(frozen=True)
+class AccountMatch:
+    """An account already in the CRM. The city tells two sites of one company apart."""
+
+    id: str
+    name: str
+    city: str | None
+
+
+def _search_words(text: str) -> list[str]:
+    """The words worth searching for. Letters and digits only, so nothing in
+    the text can change the search itself."""
+    words = [w for w in re.findall(r"[^\W_]+", text.lower()) if len(w) >= 2]
+    telling = [w for w in words if w not in _COMMON_WORDS]
+    chosen = list(dict.fromkeys(telling or words))[:MAX_SEARCH_WORDS]
+    if not chosen:
+        raise ValueError("type at least two letters of the customer's name")
+    return chosen
+
+
+def _closest(words: list[str], accounts: list[AccountMatch]) -> tuple[AccountMatch, ...]:
+    """The accounts whose name holds one of the words, those with the most first."""
+    def shared(account: AccountMatch) -> int:
+        return sum(word in account.name.lower() for word in words)
+
+    unique = {account.id: account for account in accounts if shared(account)}
+    ranked = sorted(unique.values(), key=lambda a: (-shared(a), a.name.lower(), a.id))
+    return tuple(ranked[:MAX_MATCHES])
+
+
+# --- The actions ----------------------------------------------------------------------------
 
 
 @runtime_checkable
@@ -152,6 +194,10 @@ class CrmClient(Protocol):
     def save_deal(self, deal: Deal, existing_id: str | None = None) -> str: ...
 
     def create_task(self, task: Task) -> str: ...
+
+    def find_accounts(self, text: str) -> tuple[AccountMatch, ...]:
+        """Accounts with a similar name, closest first. Changes nothing."""
+        ...
 
 
 # --- The mock --------------------------------------------------------------------------------
@@ -235,6 +281,9 @@ class MockCrm:
         call, and fail if a test asked for a failure."""
         if not isinstance(record, expected):
             raise TypeError(f"{action} needs a {expected.__name__}")
+        self._remember(action)
+
+    def _remember(self, action: str) -> None:
         self.calls.append(action)
         if self.fail_next > 0:
             self.fail_next -= 1
@@ -269,7 +318,13 @@ class MockCrm:
         )
         return f"{_ID_PREFIX}{cursor.lastrowid}"
 
-    # --- The four actions ---
+    # --- The actions ---
+
+    def find_accounts(self, text: str) -> tuple[AccountMatch, ...]:
+        words = _search_words(text)
+        self._remember("find_accounts")
+        # The mock keeps no city.
+        return _closest(words, [AccountMatch(r.id, r.fields["name"], None) for r in self.records(ACCOUNTS)])
 
     def save_account(self, account: Account, existing_id: str | None = None) -> str:
         self._begin("save_account", account, Account)
@@ -333,7 +388,10 @@ FIELDS_WE_WRITE = {
     TASKS: {"subject", "due_date", "deal", "contact"},
 }
 
-# Of those, the ones a note can leave blank. Zoho must not require them, or it
+# Fields the app looks at but never writes.
+FIELDS_WE_READ = {ACCOUNTS: {"shipping_city", "billing_city"}}
+
+# Of those we write, the ones a note can leave blank. Zoho must not require them, or it
 # would refuse a record after the first ones were already saved.
 SOMETIMES_BLANK = {
     ACCOUNTS: set(),
@@ -353,6 +411,7 @@ class ZohoNames:
     pipeline: str  # where a new deal goes
     stage: str     # and its first stage
     fields: dict[str, dict[str, str]]  # module -> our name for a field -> Zoho's name
+    read_only: dict[str, dict[str, str]]  # the same, for fields the app only reads
 
 
 def load_zoho_names(path: str | os.PathLike[str] = NAMES_PATH) -> ZohoNames:
@@ -372,23 +431,24 @@ def load_zoho_names(path: str | os.PathLike[str] = NAMES_PATH) -> ZohoNames:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         raise ValueError(f"{path.name}: cannot be read as JSON") from None
-    need_keys(raw, {"new_deal", "fields"}, "the file")
+    need_keys(raw, {"new_deal", "fields", "read_only"}, "the file")
     need_keys(raw["new_deal"], {"pipeline", "stage"}, "new_deal")
     for key, value in raw["new_deal"].items():
         # Only the ends are checked: Zoho may store two spaces inside a name.
         need(isinstance(value, str) and value != "" and value == value.strip(),
              f"new_deal {key} must be text with no space at either end")
-    need_keys(raw["fields"], set(FIELDS_WE_WRITE), "fields")
-    for module, ours in FIELDS_WE_WRITE.items():
-        names = raw["fields"][module]
-        need_keys(names, ours, module)
-        for name in names.values():
-            need(isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) is not None,
-                 f"{module}: {name!r} is not a Zoho field name")
-            need(not any(word in name.lower() for word in NEVER_WRITTEN),
-                 f"{module}: the app must never write {name}")
-        need(len(set(names.values())) == len(names), f"{module}: a Zoho field is named twice")
-    return ZohoNames(raw["new_deal"]["pipeline"], raw["new_deal"]["stage"], raw["fields"])
+    for part, expected in (("fields", FIELDS_WE_WRITE), ("read_only", FIELDS_WE_READ)):
+        need_keys(raw[part], set(expected), part)
+        for module, ours in expected.items():
+            names = raw[part][module]
+            need_keys(names, ours, f"{part} {module}")
+            for name in names.values():
+                need(isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) is not None,
+                     f"{module}: {name!r} is not a Zoho field name")
+                need(not any(word in name.lower() for word in NEVER_WRITTEN),
+                     f"{module}: the app must never touch {name}")
+            need(len(set(names.values())) == len(names), f"{module}: a Zoho field is named twice")
+    return ZohoNames(raw["new_deal"]["pipeline"], raw["new_deal"]["stage"], raw["fields"], raw["read_only"])
 
 
 # Zoho's data centers. A host must end with one of these exactly, so a
@@ -495,7 +555,7 @@ def _setup_problems(names: ZohoNames, layouts: dict[str, list[dict[str, Any]]],
             where = f" (layout {layout['name']!r})" if len(layouts[module]) > 1 else ""
             fields = {f["api_name"]: f for section in layout["sections"]
                       if section.get("type") != "unused" for f in section["fields"]}
-            for name in ours.values():
+            for name in [*ours.values(), *names.read_only.get(module, {}).values()]:
                 if name not in fields:
                     problems.append(f"Zoho no longer has the field {name} on {module}{where}")
             for name, field in fields.items():
@@ -606,13 +666,16 @@ class ZohoCrm:
             raise CrmSetupError("; ".join(problems))
 
     def _read_setting(self, what: str, query: dict[str, str]) -> Any:
-        """One read-only question about Zoho's setup. None: Zoho has nothing."""
+        return self._read(f"settings/{what}", query, "read how Zoho is set up")
+
+    def _read(self, path: str, query: dict[str, str], purpose: str) -> Any:
+        """One read-only question. None: Zoho has nothing to show."""
         try:
             response = self._http.get(
-                f"{self._api}/crm/{API_VERSION}/settings/{what}", params=query,
+                f"{self._api}/crm/{API_VERSION}/{path}", params=query,
                 headers={"Authorization": f"Zoho-oauthtoken {self._access_token}"})
         except httpx2.HTTPError:
-            raise CrmError("could not reach Zoho to read its setup") from None
+            raise CrmError(f"could not reach Zoho to {purpose}") from None
         if response.status_code == 204:
             return None
         try:
@@ -621,11 +684,36 @@ class ZohoCrm:
             body = None
         if response.status_code in (401, 403):
             code = body.get("code") if isinstance(body, dict) else None
-            raise CrmSetupError(f"the app may not read how Zoho is set up ({code or 'no code'}); "
+            raise CrmSetupError(f"the app may not {purpose} ({code or 'no code'}); "
                                 "run scripts/zoho_connect.py again to give it that permission")
         if response.status_code != 200:
-            raise CrmSetupError(f"could not read how Zoho is set up (HTTP {response.status_code})")
+            raise CrmSetupError(f"could not {purpose} (HTTP {response.status_code})")
         return body
+
+    def find_accounts(self, text: str) -> tuple[AccountMatch, ...]:
+        words = _search_words(text)
+        if not self._connected:
+            raise CrmError("not connected to Zoho; connect() must succeed first")
+        name = self._names.fields[ACCOUNTS]["name"]
+        cities = self._names.read_only[ACCOUNTS]
+        fields = [name, cities["shipping_city"], cities["billing_city"]]
+        found = []
+        for word in words:
+            # In Zoho's search, "equals" on a text field means "contains".
+            answer = self._read(f"{ACCOUNTS}/search",
+                                {"criteria": f"({name}:equals:{word})", "fields": ",".join(fields)},
+                                "search the customers in Zoho")
+            try:
+                for record in answer["data"] if answer else []:
+                    # The shipping city is where the site is.
+                    match = AccountMatch(record["id"], record[name],
+                                         record.get(fields[1]) or record.get(fields[2]))
+                    if not (match.id.isdigit() and match.name.strip()):
+                        raise ValueError
+                    found.append(match)
+            except (KeyError, TypeError, AttributeError, ValueError):
+                raise CrmError("Zoho's answer to the search was unreadable") from None
+        return _closest(words, found)
 
     def _call(self, method: str, path: str, body: dict[str, Any]) -> str:
         """Send one record and return its Zoho id. An expired token is

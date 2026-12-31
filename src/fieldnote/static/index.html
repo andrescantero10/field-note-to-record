@@ -40,6 +40,17 @@
         <button id="confirm-all" type="button" class="main">Confirm all</button>
         <button id="write-crm" type="button" class="main" hidden>Write to CRM</button>
       </div>
+      <div id="customer-area" hidden>
+        <h2>Customer in the CRM</h2>
+        <div id="customer-search">
+          <label for="customer-text">Look for</label>
+          <input id="customer-text" type="text" maxlength="500">
+          <div class="buttons">
+            <button id="find-customer" type="button" class="main">Find in CRM</button>
+          </div>
+        </div>
+        <div id="customer-result"></div>
+      </div>
       <div id="quote-area" hidden>
         <h2>Quote</h2>
         <label for="discount">Discount in dollars (0 for none)</label>

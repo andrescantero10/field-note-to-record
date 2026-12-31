@@ -17,7 +17,10 @@ Rules enforced here, so no other part of the app can skip them:
   reviewer confirms it as a second step.
 - Only the person who wrote a note may confirm, reject or edit what was
   extracted from it. Anyone else is refused, and the refusal is logged.
-- Every confirm, reject and edit passes the policy check first, which also
+- The customer is picked by that same person, never by the app: one of the
+  accounts the last CRM search found, or "new", and only after a search. The
+  pick is tied to the confirmed account name, so editing the name undoes it.
+- Every confirm, reject, edit and pick passes the policy check first, which also
   writes it to the audit log.
 - After a note is locked, nothing about it can change.
 
@@ -98,6 +101,34 @@ BEGIN SELECT RAISE(ABORT, 'what the AI suggested cannot be changed'); END;
 CREATE TRIGGER IF NOT EXISTS candidates_locked BEFORE UPDATE ON candidates
 WHEN EXISTS (SELECT 1 FROM note_locks WHERE note_id = OLD.note_id)
 BEGIN SELECT RAISE(ABORT, 'the note is locked'); END;
+
+-- What the last CRM search for the note's customer found.
+CREATE TABLE IF NOT EXISTS account_searches (
+    note_id      INTEGER PRIMARY KEY REFERENCES notes(id),
+    account_name TEXT NOT NULL,   -- the confirmed name when the search was made
+    found        TEXT NOT NULL,   -- JSON: [[crm_id, name, city], ...]
+    searched_at  TEXT NOT NULL
+);
+-- Which customer the note is about, picked by its author.
+CREATE TABLE IF NOT EXISTS account_choices (
+    note_id      INTEGER PRIMARY KEY REFERENCES notes(id),
+    account_name TEXT NOT NULL,   -- the confirmed name when the pick was made
+    crm_id       TEXT,            -- NULL: a new customer, not created yet
+    crm_name     TEXT NOT NULL,
+    crm_city     TEXT,
+    created      INTEGER NOT NULL DEFAULT 0,  -- 1: this app created crm_id
+    chosen_by    TEXT NOT NULL,
+    chosen_at    TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS account_choices_no_insert BEFORE INSERT ON account_choices
+WHEN EXISTS (SELECT 1 FROM note_locks WHERE note_id = NEW.note_id)
+BEGIN SELECT RAISE(ABORT, 'the note is locked'); END;
+CREATE TRIGGER IF NOT EXISTS account_choices_no_update BEFORE UPDATE ON account_choices
+WHEN EXISTS (SELECT 1 FROM note_locks WHERE note_id = OLD.note_id)
+BEGIN SELECT RAISE(ABORT, 'the note is locked'); END;
+CREATE TRIGGER IF NOT EXISTS account_choices_no_delete BEFORE DELETE ON account_choices
+WHEN EXISTS (SELECT 1 FROM note_locks WHERE note_id = OLD.note_id)
+BEGIN SELECT RAISE(ABORT, 'the note is locked'); END;
 """
 
 _COLUMNS = (
@@ -129,6 +160,25 @@ class Note:
     text: str
     created_at: str
     locked: bool
+
+
+@dataclass(frozen=True)
+class FoundAccount:
+    """An account a CRM search found, as the reviewer sees it."""
+
+    crm_id: str
+    name: str
+    city: str | None
+
+
+@dataclass(frozen=True)
+class AccountChoice:
+    """The customer picked for a note. crm_id None: a new one, not created yet."""
+
+    crm_id: str | None
+    name: str
+    city: str | None
+    created: bool  # this app created it
 
 
 @dataclass(frozen=True)
@@ -362,6 +412,97 @@ class CandidateStore:
         return _to_candidate(row)
 
     # --- The reviewer's decisions --------------------------------------------------
+
+    # --- Which customer the note is about ---
+
+    def confirmed_account_name(self, note_id: int) -> str:
+        row = self._conn.execute(
+            "SELECT value FROM candidates"
+            " WHERE note_id = ? AND name = 'account.name' AND state = 'confirmed'", (note_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("confirm the account name first")
+        return row[0]
+
+    def note_to_search(self, note_id: int, actor: str) -> Note:
+        """The note, if actor may look for its customer now. Raises otherwise."""
+        note = self._require_unlocked(note_id)
+        self._require_author(note, actor, "crm.search")
+        self.confirmed_account_name(note_id)
+        return note
+
+    def save_account_search(self, note_id: int, found: tuple[FoundAccount, ...]) -> None:
+        """Remember what a search found. It replaces the note's last search."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO account_searches (note_id, account_name, found, searched_at)"
+            " VALUES (?, ?, ?, ?)",
+            (note_id, self.confirmed_account_name(note_id),
+             json.dumps([[a.crm_id, a.name, a.city] for a in found]), self._now()),
+        )
+
+    def account_choice(self, note_id: int) -> AccountChoice | None:
+        """The customer picked, or None if none is, or if the account name
+        changed since. An account this app created stays the note's customer."""
+        row = self._conn.execute(
+            "SELECT crm_id, crm_name, crm_city, created, account_name FROM account_choices WHERE note_id = ?",
+            (note_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if not row[3]:
+            try:
+                if row[4] != self.confirmed_account_name(note_id):
+                    return None
+            except ValueError:
+                return None
+        return AccountChoice(row[0], row[1], row[2], bool(row[3]))
+
+    def choose_account(self, note_id: int, actor: str, crm_id: str | None) -> AccountChoice:
+        """Pick one of the accounts the last search found, or None for a new customer."""
+        note = self._require_unlocked(note_id)
+        self._require_author(note, actor, "crm.choose_account")
+        account_name = self.confirmed_account_name(note_id)
+        current = self.account_choice(note_id)
+        if current is not None and current.created:
+            raise ValueError("this customer was already created in the CRM")
+        search = self._conn.execute(
+            "SELECT found FROM account_searches WHERE note_id = ? AND account_name = ?",
+            (note_id, account_name),
+        ).fetchone()
+        if search is None:
+            raise ValueError("look for the customer in the CRM first")
+        choice = AccountChoice(None, account_name, None, False)
+        if crm_id is not None:
+            found = {account[0]: account for account in json.loads(search[0])}
+            if crm_id not in found:
+                raise ValueError("pick one of the customers the search found")
+            choice = AccountChoice(*found[crm_id], False)
+        if choice == current:
+            return choice  # a second tap changes nothing
+
+        decision = self._policy.check(ActionRequest(
+            "crm.choose_account", requester=actor, record_owner=note.author,
+            details={"note_id": note_id, "account": account_name, "crm_id": crm_id,
+                     "crm_name": choice.name, "crm_city": choice.city},
+        ))
+        if not decision.allowed:
+            raise ActionRefused(decision)
+        self._save_choice(note_id, account_name, choice, actor)
+        return choice
+
+    def account_was_created(self, note_id: int, crm_id: str, actor: str) -> None:
+        """The writer created this account, so the note's customer is settled."""
+        name = self.confirmed_account_name(note_id)
+        self._save_choice(note_id, name, AccountChoice(crm_id, name, None, True), actor)
+
+    def _save_choice(self, note_id: int, account_name: str, choice: AccountChoice, actor: str) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO account_choices"
+            " (note_id, account_name, crm_id, crm_name, crm_city, created, chosen_by, chosen_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (note_id, account_name, choice.crm_id, choice.name, choice.city, int(choice.created),
+             actor, self._now()),
+        )
 
     def _check_policy(self, action_type: str, actor: str, candidate: Candidate,
                       note: Note, extra: dict) -> None:

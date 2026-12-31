@@ -10,8 +10,15 @@ from datetime import datetime, timezone
 import pytest
 
 from fieldnote.audit import AuditLog
-from fieldnote.candidates import CandidateStore, NotFound
-from fieldnote.crm import CrmError, MockCrm
+from fieldnote.candidates import (
+    AccountChoice,
+    CandidateStore,
+    FoundAccount,
+    NotAuthor,
+    NoteLocked,
+    NotFound,
+)
+from fieldnote.crm import Account, Contact, CrmError, MockCrm
 from fieldnote.extraction import check_model_output
 from fieldnote.policy import ActionRefused, PolicyEngine, Rule, Tier
 from fieldnote.policy_table import POLICY_TABLE
@@ -65,7 +72,7 @@ class App:
         note = self.store.submit_note(NOTE, author)
         return dict(zip(NAMES, self.store.save_extraction(note.id, EXTRACTION), strict=True))
 
-    def reviewed_note(self, author=REP):
+    def reviewed_note(self, author=REP, choose=True):
         """The worked example with every suggestion decided: the gripper gets
         a product, everything else is confirmed as suggested."""
         c = self.new_note(author)
@@ -74,6 +81,9 @@ class App:
         self.store.edit_item(c["gripper"].id, author, product_id="GRIP-2F-85")
         self.store.confirm(c["gripper"].id, author)
         self.store.confirm(c["promise"].id, author)
+        if choose:
+            self.store.save_account_search(c["account"].note_id, ())
+            self.store.choose_account(c["account"].note_id, author, None)  # a new customer
         return c
 
     def crm_log(self):
@@ -186,7 +196,8 @@ def test_a_note_with_anything_left_to_review_is_not_written(app):
     with pytest.raises(NotReady) as caught:
         app.writer.write_note(c["account"].note_id, REP)
 
-    assert caught.value.problems == ("3 suggestions are still to review",)
+    assert caught.value.problems == (
+        "3 suggestions are still to review", "the customer is not picked: find it in the CRM, or say it is new")
     assert "3 suggestions are still to review" in str(caught.value)
     assert app.crm.calls == [] and app.crm_log() == []
     assert not app.store.get_note(c["account"].note_id).locked
@@ -464,6 +475,8 @@ def test_hostile_text_is_written_as_plain_text(app):
     text = "Robert'); DROP TABLE crm_links;-- <script>alert(1)</script>"
     app.store.edit_value(c["account"].id, REP, text)
     app.store.confirm(c["account"].id, REP)
+    app.writer.find_accounts(c["account"].note_id, REP, text)  # the hostile name is searched too
+    app.store.choose_account(c["account"].note_id, REP, None)
 
     app.writer.write_note(c["account"].note_id, REP)
 
@@ -491,3 +504,259 @@ def test_a_task_is_never_created_twice(app, monkeypatch):
 
     assert len(app.crm.records("Tasks")) == 1  # a task cannot be updated, so it is left as it was
     assert result.records[-1].result == "already written" and result.locked
+
+
+# --- Finding the customer before creating one ---------------------------------------------------------
+
+
+def ready_note(app, *existing):
+    """A reviewed note whose customer is not picked yet, and the ids of the
+    accounts already in the CRM."""
+    ids = [app.crm.save_account(Account(name)) for name in existing]
+    note_id = app.reviewed_note(choose=False)["account"].note_id
+    app.crm.calls.clear()
+    return note_id, *ids
+
+
+def test_a_note_is_not_written_until_the_customer_is_picked(app):
+    note_id, bayside = ready_note(app, "Bayside Packaging")
+
+    with pytest.raises(NotReady) as caught:
+        app.writer.write_note(note_id, REP)
+    assert caught.value.problems == ("the customer is not picked: find it in the CRM, or say it is new",)
+
+    # One perfect match, and still nothing is picked for the salesperson.
+    app.writer.find_accounts(note_id, REP, "Bayside Packaging")
+    assert app.store.account_choice(note_id) is None
+    with pytest.raises(NotReady):
+        app.writer.write_note(note_id, REP)
+    assert app.crm.calls == ["find_accounts"]
+
+
+def test_an_existing_customer_is_linked_and_left_as_it_is(app):
+    note_id, bayside = ready_note(app, "Bayside Packaging, Boca")
+    before = app.crm.records("Accounts")
+
+    found = app.writer.find_accounts(note_id, REP, "Bayside Packaging")
+    choice = app.store.choose_account(note_id, REP, bayside)
+    result = app.writer.write_note(note_id, REP)
+
+    assert found == (FoundAccount(bayside, "Bayside Packaging, Boca", None),)
+    assert choice == app.store.account_choice(note_id) == AccountChoice(bayside, "Bayside Packaging, Boca", None, False)
+    assert app.crm.records("Accounts") == before          # no second account, same name
+    assert "save_account" not in app.crm.calls
+    assert fields_of(app, "Contacts")[0]["account_id"] == bayside
+    assert fields_of(app, "Deals")[0]["account_id"] == bayside
+    assert result.records[0] == WrittenRecord("account", bayside, "existing customer")
+    assert app.crm_log()[-1][2]["written"] == ["contact", "deal", "task"]
+    again = app.writer.write_note(note_id, REP)            # and a second tap still changes nothing
+    assert [r.result for r in again.records] == ["existing customer"] + ["already written"] * 3
+    assert app.crm.records("Accounts") == before
+
+
+def test_a_new_customer_is_created_even_beside_one_with_the_same_name(app):
+    # Two sites of one chain. The person decides.
+    note_id, other = ready_note(app, "Bayside Packaging")
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    app.store.choose_account(note_id, REP, None)
+
+    result = app.writer.write_note(note_id, REP)
+
+    assert len(app.crm.records("Accounts")) == 2
+    assert result.records[0].crm_id != other and result.records[0].result == "written"
+    assert app.store.account_choice(note_id) == AccountChoice(result.records[0].crm_id, "Bayside Packaging", None, True)
+
+
+def test_the_pick_keeps_the_city_so_two_sites_stay_apart(app):
+    note_id, *_ = ready_note(app)
+    app.store.save_account_search(note_id, (FoundAccount("501", "Bayside Packaging", "Tampa"),
+                                            FoundAccount("502", "Bayside Packaging", "Boca Raton")))
+    app.store.choose_account(note_id, REP, "502")
+    assert app.store.account_choice(note_id) == AccountChoice("502", "Bayside Packaging", "Boca Raton", False)
+    log = app.audit.events()[-1].details["request_details"]
+    assert (log["crm_id"], log["crm_city"]) == ("502", "Boca Raton")
+
+
+def test_new_can_only_be_said_after_looking(app):
+    note_id, _ = ready_note(app, "Bayside Packaging")
+    with pytest.raises(ValueError, match="look for the customer"):
+        app.store.choose_account(note_id, REP, None)
+    assert app.store.account_choice(note_id) is None
+
+
+def test_only_an_account_from_the_last_search_can_be_picked(app):
+    note_id, bayside, zenith = ready_note(app, "Bayside Packaging", "Zenith Tools")
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    for crm_id in (zenith, "mock-999", "", 7):
+        with pytest.raises(ValueError, match="one of the customers"):
+            app.store.choose_account(note_id, REP, crm_id)
+
+    app.writer.find_accounts(note_id, REP, "Zenith")  # other words are fine: names get misheard
+    with pytest.raises(ValueError, match="one of the customers"):
+        app.store.choose_account(note_id, REP, bayside)
+    assert app.store.choose_account(note_id, REP, zenith).crm_id == zenith
+
+
+@pytest.mark.parametrize("pick_existing", [True, False])
+def test_editing_the_company_name_undoes_the_pick(app, pick_existing):
+    note_id, bayside = ready_note(app, "Bayside Packaging")
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    app.store.choose_account(note_id, REP, bayside if pick_existing else None)
+
+    account = app.store.candidates(note_id)[0]
+    app.store.edit_value(account.id, REP, "Harbor Foods")
+    assert app.store.account_choice(note_id) is None  # not even while the name waits for its confirm
+    app.store.confirm(account.id, REP)
+
+    assert app.store.account_choice(note_id) is None
+    with pytest.raises(NotReady, match="customer is not picked"):
+        app.writer.write_note(note_id, REP)
+    # The old search was for the old name, so it does not count either.
+    with pytest.raises(ValueError, match="look for the customer"):
+        app.store.choose_account(note_id, REP, None)
+    assert "save_contact" not in app.crm.calls
+
+
+def test_the_name_must_be_confirmed_before_a_search(app):
+    c = app.new_note()
+    note_id = c["account"].note_id
+    for attempt in (lambda: app.writer.find_accounts(note_id, REP, "Bayside"),
+                    lambda: app.store.choose_account(note_id, REP, None)):
+        with pytest.raises(ValueError, match="confirm the account name first"):
+            attempt()
+    assert app.crm.calls == []
+
+
+def test_only_the_author_may_search_or_pick(app):
+    note_id, bayside = ready_note(app, "Bayside Packaging")
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    app.crm.calls.clear()
+    for attempt in (lambda: app.writer.find_accounts(note_id, "owner", "Bayside"),
+                    lambda: app.store.choose_account(note_id, "owner", bayside)):
+        with pytest.raises(NotAuthor):
+            attempt()
+    assert app.crm.calls == [] and app.store.account_choice(note_id) is None
+    assert [(e.actor, e.action_type, e.outcome) for e in app.audit.events()][-2:] == [
+        ("owner", "crm.search", "refused"), ("owner", "crm.choose_account", "refused")]
+
+
+@pytest.mark.parametrize("missing", ["crm.search", "crm.choose_account"])
+def test_searching_and_picking_need_their_row_in_the_policy_table(tmp_path, missing):
+    table = {name: rule for name, rule in POLICY_TABLE.items() if name != missing}
+    app = App(tmp_path / "x.db", table)
+    note_id, _ = ready_note(app, "Bayside Packaging")
+    with pytest.raises(ActionRefused):
+        app.writer.find_accounts(note_id, REP, "Bayside")
+        app.store.choose_account(note_id, REP, None)
+    assert app.crm.calls == ([] if missing == "crm.search" else ["find_accounts"])
+    assert app.store.account_choice(note_id) is None
+    app.close()
+
+
+def test_the_search_and_the_pick_are_in_the_audit_log(app):
+    note_id, bayside = ready_note(app, "Bayside Packaging")
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    app.store.choose_account(note_id, REP, bayside)
+    app.store.choose_account(note_id, REP, bayside)  # a second tap is not a second decision
+    app.store.choose_account(note_id, REP, None)
+
+    log = [(e.action_type, e.outcome, e.details) for e in app.audit.events()
+           if e.action_type in ("crm.search", "crm.choose_account")]
+    assert [(a, o) for a, o, _ in log] == [
+        ("crm.search", "allowed"), ("crm.search", "succeeded"),
+        ("crm.choose_account", "allowed"), ("crm.choose_account", "allowed")]
+    assert log[0][2]["request_details"] == {"note_id": note_id, "text": "Bayside"}
+    assert log[1][2] == {"note_id": note_id, "found": [bayside]}
+    assert log[2][2]["request_details"] == {"note_id": note_id, "account": "Bayside Packaging",
+                                            "crm_id": bayside, "crm_name": "Bayside Packaging",
+                                            "crm_city": None}
+    assert log[3][2]["request_details"]["crm_id"] is None
+
+
+def test_a_failed_search_is_logged_and_leaves_nothing_to_pick_from(app):
+    note_id, _ = ready_note(app, "Bayside Packaging")
+    app.crm.fail_next = 1
+    with pytest.raises(CrmError):
+        app.writer.find_accounts(note_id, REP, "Bayside")
+    last = app.audit.events()[-1]
+    assert (last.action_type, last.outcome, last.details) == ("crm.search", "failed", {"note_id": note_id})
+    with pytest.raises(ValueError, match="look for the customer"):
+        app.store.choose_account(note_id, REP, None)
+
+
+def test_a_search_with_no_real_word_is_logged_as_failed(app):
+    note_id, _ = ready_note(app, "Bayside Packaging")
+    with pytest.raises(ValueError, match="two letters"):
+        app.writer.find_accounts(note_id, REP, "?!")
+    assert [(e.action_type, e.outcome) for e in app.audit.events()][-2:] == [
+        ("crm.search", "allowed"), ("crm.search", "failed")]
+
+
+def test_the_pick_can_change_after_a_half_finished_write(app, monkeypatch):
+    note_id, first, second = ready_note(app, "Bayside Packaging", "Bayside Marina")
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    app.store.choose_account(note_id, REP, first)
+    monkeypatch.setattr(app.crm, "save_deal", lambda *a: (_ for _ in ()).throw(CrmError("no")))
+    with pytest.raises(CrmError):
+        app.writer.write_note(note_id, REP)
+    monkeypatch.undo()
+
+    app.store.choose_account(note_id, REP, second)
+    app.writer.write_note(note_id, REP)
+
+    assert [f["account_id"] for f in fields_of(app, "Contacts") + fields_of(app, "Deals")] == [second, second]
+    assert fields_of(app, "Accounts") == [{"name": "Bayside Packaging"}, {"name": "Bayside Marina"}]
+
+
+def test_an_account_the_app_already_created_cannot_be_swapped(app, monkeypatch):
+    # Otherwise the created one would be left behind as a stray customer.
+    note_id, other = ready_note(app, "Bayside Marina")
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    app.store.choose_account(note_id, REP, None)
+    monkeypatch.setattr(app.crm, "save_deal", lambda *a: (_ for _ in ()).throw(CrmError("no")))
+    with pytest.raises(CrmError):
+        app.writer.write_note(note_id, REP)
+    monkeypatch.undo()
+
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    with pytest.raises(ValueError, match="already created"):
+        app.store.choose_account(note_id, REP, other)
+    app.writer.write_note(note_id, REP)
+    assert len(app.crm.records("Accounts")) == 2
+
+
+def test_a_written_note_keeps_its_customer(app, tmp_path):
+    note_id, bayside = ready_note(app, "Bayside Packaging")
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    app.store.choose_account(note_id, REP, bayside)
+    app.writer.write_note(note_id, REP)
+
+    app.crm.calls.clear()
+    for attempt in (lambda: app.writer.find_accounts(note_id, REP, "Bayside"),
+                    lambda: app.store.choose_account(note_id, REP, None)):
+        with pytest.raises(NoteLocked):
+            attempt()
+    assert app.crm.calls == []
+    # Not even by editing the database.
+    conn = sqlite3.connect(app.db_path)
+    for change in ("UPDATE account_choices SET crm_id = 'x'", "DELETE FROM account_choices",
+                   "INSERT OR REPLACE INTO account_choices SELECT note_id, account_name, 'x', crm_name, crm_city,"
+                   " created, chosen_by, chosen_at FROM account_choices"):
+        with pytest.raises(sqlite3.IntegrityError, match="locked"):
+            conn.execute(change)
+    conn.close()
+
+
+def test_a_known_contact_is_not_moved_to_a_duplicate_customer(app):
+    # The worst case before this step: the same company twice, and the contact
+    # moved to the copy.
+    note_id, bayside = ready_note(app, "Bayside Packaging")
+    app.crm.save_contact(Contact("Dana", email="dana@bayside.example", account_id=bayside))
+    email = app.store.candidates(note_id)[2]
+    app.store.edit_value(email.id, REP, "dana@bayside.example")
+    app.store.confirm(email.id, REP)
+    app.writer.find_accounts(note_id, REP, "Bayside")
+    app.store.choose_account(note_id, REP, bayside)
+    app.writer.write_note(note_id, REP)
+    assert len(app.crm.records("Accounts")) == 1
+    assert [c["account_id"] for c in fields_of(app, "Contacts")] == [bayside]

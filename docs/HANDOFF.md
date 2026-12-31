@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1460 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1538 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -89,7 +89,7 @@ and make a paid call.
 
 ### Start here next
 
-**Next: CRM fit 3 (find before create, owner, addresses).** The company reorganized its
+**Next: CRM fit 3b (the contact).** The company reorganized its
 CRM in December 2026, so the app is being fitted to it before Task 15b. Read
 `private/CRM_CHANGES_2026-12-31.md` first: it has the conflicts, the design and
 the open questions for the owner. Order, one task each, each with its own plan:
@@ -98,12 +98,18 @@ the open questions for the owner. Order, one task each, each with its own plan:
    fit 1" after 10b in section 7).
 2. Done 2026-12-31: the check of Zoho's setup before every write (see "As
    built, CRM fit 2").
-3. Look for an existing account and contact before creating one; the person
-   picks. Never overwrite a filled field. Copy the contact's lead source. Set
-   the deal's owner to the salesperson who wrote the note. Ask that person for
-   the billing and shipping addresses, only the parts the CRM does not have.
-   This is too much for one task: split it when planning. It needs more read
-   permissions (search, users), so the setup script changes again.
+3. Split in four:
+   - 3a. Done 2026-12-31: find the customer, a person picks (see "As built, CRM
+     fit 3a").
+   - 3b. The same for the contact. Never overwrite a filled field; copy the
+     contact's lead source to the deal. Until this is built, a known email still
+     overwrites the contact, so do not try live before it.
+   - 3c. The deal's owner is the salesperson who wrote the note. Needs a
+     permission to read users.
+   - 3d. Ask that person for the billing and shipping addresses, only the parts
+     the CRM does not have. He types them; the AI never guesses one.
+   The setup script gains permissions along the way: the developer runs it once,
+   after 3d.
 4. Discounts per line, before tax: `docs/PRICING_SPEC.md`, engine and page here,
    the checker in a **fresh session**.
 5. Products and quantities (never prices) on the deal, if the owner agrees.
@@ -717,6 +723,33 @@ Add `fastapi`, `uvicorn` and `httpx` (needed by the test client) in this task.
 - Next for real company use: a Zoho sandbox in the company org (owner's
   decision), a real login, consent for sending notes to the model.
 
+**As built, CRM fit 3a (find the customer), 2026-12-31.**
+- `find_accounts(text)` in `crm.py`, on both clients: reads only, returns up to
+  ten `AccountMatch(id, name, city)`, closest first. It searches each telling
+  word of the name (up to four; not "LLC", "the"...). Only letters and digits
+  reach Zoho, so a name cannot change the search.
+- Zoho's search: `GET /crm/v8/Accounts/search?criteria=(Account_Name:equals:word)`.
+  Its documentation says `equals` means "contains" on a text field, 204 means
+  nothing found, and a new record can take a moment to appear. It needs
+  `ZohoSearch.securesearch.READ`. An error is never read as "nothing found".
+- `zoho_names.json` has a new part, `read_only`: the two city fields. The setup
+  check covers them; the app never writes them.
+- `Writer.find_accounts(note_id, actor, text)`: author only, policy check
+  `crm.search`, then the search; the store keeps what was found.
+- `CandidateStore.choose_account(note_id, actor, crm_id)`: `None` means new. It
+  must follow a search and be one of the accounts found. Policy check
+  `crm.choose_account`. `account_choice(note_id)` returns None once the
+  confirmed account name differs from the one at the time of the pick.
+- `write_note` needs a pick (`NotReady` otherwise). Existing: no account call,
+  result `existing customer`, no row in `crm_links`. New: created as before, and
+  then the pick is settled (`created`) and cannot be swapped.
+- Routes: `POST /notes/{id}/accounts/search` and `POST /notes/{id}/account`. The
+  body must say `crm_id`; leaving it out is an error, never "new".
+- Page: `drawCustomer()` in `app.js`. "Write to CRM" is hidden until a customer
+  is picked, and while he is changing the pick.
+- The deal is still named after the confirmed account name, not the CRM's name.
+- Not tried live.
+
 **As built, CRM fit 2 (the check before every write), 2026-12-31.**
 - `ZohoCrm.connect()` calls `_check_setup()` after the org check. The writer's
   client is opened anew for each write, so the check runs before every write
@@ -828,10 +861,9 @@ and can be retried safely.
   as `2026-11-20` (spaces around it ignored) becomes `due_date`; any other
   words are added to the subject as `(due: ...)` unless already in it.
   All three were decided by the developer on 2026-11-16.
-- Known limits (in the README): a second note about the same company makes a
-  second account, because the writer does not search the CRM; and a crash
-  between the CRM's answer and saving the link could duplicate a record.
-  Both are worth revisiting in 10b (search before create).
+- Known limit (in the README): a crash between the CRM's answer and saving the
+  link could duplicate a record. (The other one, a second account for the same
+  company, was closed by CRM fit 3a.)
 
 **As built, 11b (route and button), 2026-11-29.** Done quickly, at the
 developer's request, before the Check Point 3 check-in.
@@ -1088,9 +1120,11 @@ listed in the README's limitations by the end.
   Fine for two users; stated in the README.
 - **A note whose extraction keeps failing stays saved with no candidates.**
   It can be retried, but never removed (notes are immutable).
-- **Duplicate accounts across notes.** The writer never writes one note twice,
-  but it does not search the CRM, so two notes about one company make two
-  accounts. Stated in the README; revisit in 10b.
+- **Duplicate customers are now a person's mistake.** The app shows similar names
+  and he picks; nothing stops him from saying "new" beside a match.
+- **`INSERT OR REPLACE` gets past some triggers.** `account_choices` and the
+  quote tables are protected against it; `notes`, `note_locks`, `candidates`
+  and `audit_events` are not yet.
 - **A crash between the CRM's answer and saving the link** could duplicate one
   record on retry. Stated in the README.
 - **A not-ready write attempt is not logged.** `NotReady` is raised before any

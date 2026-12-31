@@ -160,3 +160,30 @@ def test_the_script_names_the_acting_user_on_every_request():
 def test_the_page_stores_nothing_in_the_browser():
     for storage in ("localStorage", "sessionStorage", "document.cookie", "indexedDB"):
         assert storage not in SCRIPT
+
+
+# --- Picking the customer --------------------------------------------------------------
+
+
+def test_the_page_never_picks_the_customer_by_itself():
+    # Besides its definition, pickCustomer is only ever what a button does when tapped.
+    uses = [line.strip() for line in SCRIPT.splitlines() if "pickCustomer(" in line]
+    assert uses[0].startswith("async function pickCustomer(")
+    assert len(uses) == 3
+    assert all("makeButton(" in line and "() => pickCustomer(" in line for line in uses[1:])
+    # And the only request that saves a pick is the one inside it.
+    assert SCRIPT.count('"/account"') == 1
+
+
+def test_write_is_not_offered_while_the_customer_is_being_changed():
+    # Otherwise the pick he is about to replace could be written.
+    rule = SCRIPT[SCRIPT.index('byId("write-crm").hidden ='):]
+    rule = rule[:rule.index(";\n")]
+    assert "view.account_choice === null || changing" in rule
+    assert SCRIPT.index("  drawCustomer();\n") < SCRIPT.index('byId("write-crm").hidden =')
+
+
+def test_the_new_customer_button_appears_only_after_a_search():
+    body = SCRIPT[SCRIPT.index("function drawCustomer("):]
+    body = body[:body.index("\n}\n")]
+    assert body.index("if (found === null) return;") < body.index("pickCustomer(null)")
