@@ -802,7 +802,7 @@ def test_a_reviewed_note_is_written_to_the_crm_and_locked(client, saved, db_path
     ]
     assert all(r["crm_id"].startswith("mock-") for r in body["records"])
     records = crm_records(db_path)
-    assert records["Accounts"] == [{"name": "Bayside Packaging"}]
+    assert records["Accounts"] == [{"name": "Bayside Packaging", "owner_id": "mock-user-sales_rep"}]
     assert [len(v) for v in records.values()] == [1, 1, 1, 1]
 
     after = client.get("/notes/1", headers=REP).json()

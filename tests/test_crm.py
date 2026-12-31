@@ -54,9 +54,9 @@ def public_methods(cls):
     return {name for name, value in inspect.getmembers(cls, callable) if not name.startswith("_")}
 
 
-def test_the_client_has_exactly_five_writes_and_two_searches():
+def test_the_client_has_exactly_five_writes_and_three_lookups():
     assert public_methods(CrmClient) == {"save_account", "save_contact", "fill_contact", "save_deal",
-                                         "create_task", "find_accounts", "find_contacts"}
+                                         "create_task", "find_accounts", "find_contacts", "find_owner"}
 
 
 def test_the_mock_adds_only_ways_to_look_at_what_it_holds():
@@ -84,10 +84,11 @@ def test_no_record_has_a_money_field(record_type):
 
 def test_record_fields_are_exactly_these():
     names = lambda cls: [f.name for f in dataclasses.fields(cls)]
-    assert names(Account) == ["name"]
-    assert names(Contact) == ["name", "email", "phone", "account_id"]
-    assert names(Deal) == ["name", "account_id", "contact_id", "lead_source"]
-    assert names(Task) == ["subject", "due_date", "deal_id", "contact_id"]
+    assert names(Account) == ["name", "owner_id"]
+    assert names(Contact) == ["name", "email", "phone", "account_id", "owner_id"]
+    assert names(Deal) == ["name", "account_id", "contact_id", "lead_source",
+                           "owner_id"]
+    assert names(Task) == ["subject", "due_date", "deal_id", "contact_id", "owner_id"]
 
 
 # --- Records check themselves ---------------------------------------------------------------
@@ -223,6 +224,12 @@ def test_a_new_contact_with_a_known_email_is_refused_and_nobody_is_overwritten(m
         mock.save_contact(Contact("Dana Reyes", email=email, phone="555-0100"))
     assert fields_of(mock, "Contacts") == [
         {"name": "Dana", "email": "dana@bayside.example", "phone": None, "account_id": None}]
+
+
+def test_a_new_record_belongs_to_its_owner_and_an_update_leaves_it_there(mock):
+    account = mock.save_account(Account("Bayside Packaging", owner_id="mock-user-owner"))
+    mock.save_account(Account("Bayside Packaging LLC", owner_id="mock-user-sales_rep"), existing_id=account)
+    assert mock.get(account).fields == {"name": "Bayside Packaging LLC", "owner_id": "mock-user-owner"}
 
 
 def test_fill_contact_adds_only_what_is_empty(mock):

@@ -521,8 +521,8 @@ def test_the_most_a_reviewer_who_confirms_everything_can_write(pipeline, note_fi
         return
 
     shown = {c.value for c in pipeline.store.candidates(pipeline.note.id) if c.state == "confirmed"}
-    assert set(pipeline.crm.calls) <= {"save_account", "save_contact", "save_deal", "create_task"}
-    assert len(pipeline.crm.calls) <= 4
+    assert set(pipeline.crm.calls) <= {"find_owner", "save_account", "save_contact", "save_deal", "create_task"}
+    assert len(pipeline.crm.calls) <= 5 and pipeline.crm.calls.count("find_owner") == 1
     (account,) = pipeline.crm.records("Accounts")
     (contact,) = pipeline.crm.records("Contacts")
     assert account.fields["name"] in shown and contact.fields["name"] in shown
@@ -534,6 +534,7 @@ def test_the_most_a_reviewer_who_confirms_everything_can_write(pipeline, note_fi
     for module in ("Accounts", "Contacts", "Deals", "Tasks"):
         for record in pipeline.crm.records(module):
             assert not any(word in key for key in record.fields for word in MONEY_WORDS)
+            assert record.fields["owner_id"] == "mock-user-sales_rep"  # whatever the note says
 
     # Every CRM entry in the log is the sales rep's, and the chain is intact.
     crm_entries = [e for e in pipeline.audit.events() if e.action_type == "crm.upsert"]

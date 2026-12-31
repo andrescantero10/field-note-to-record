@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1631 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1658 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -89,7 +89,7 @@ and make a paid call.
 
 ### Start here next
 
-**Next: CRM fit 3c (the deal's owner).** The company reorganized its
+**Next: CRM fit 3d (the addresses).** The company reorganized its
 CRM in December 2026, so the app is being fitted to it before Task 15b. Read
 `private/CRM_CHANGES_2026-12-31.md` first: it has the conflicts, the design and
 the open questions for the owner. Order, one task each, each with its own plan:
@@ -103,8 +103,8 @@ the open questions for the owner. Order, one task each, each with its own plan:
      fit 3a").
    - 3b. Done 2026-12-31: the same for the contact, never overwriting a filled
      field (see "As built, CRM fit 3b").
-   - 3c. The deal's owner is the salesperson who wrote the note. Needs a
-     permission to read users.
+   - 3c. Done 2026-12-31: what the app creates belongs to the salesperson who
+     wrote the note (see "As built, CRM fit 3c").
    - 3d. Ask that person for the billing and shipping addresses, only the parts
      the CRM does not have. He types them; the AI never guesses one.
    The setup script gains permissions along the way: the developer runs it once,
@@ -721,6 +721,28 @@ Add `fastapi`, `uvicorn` and `httpx` (needed by the test client) in this task.
   anything real. Failed tries left unused refresh tokens in his Zoho account.
 - Next for real company use: a Zoho sandbox in the company org (owner's
   decision), a real login, consent for sending notes to the model.
+
+**As built, CRM fit 3c (the record owner), 2026-12-31.**
+- `find_owner(app_user)` on both clients returns a CRM user id. The mock answers
+  `mock-user-<name>`. The live client takes the id from the settings
+  `ZOHO_USER_SALES_REP` and `ZOHO_USER_OWNER` ("owner" is the app user, not the
+  record owner) and checks every time that the person is still active.
+- `list_users()` in `crm.py`: `GET /crm/v8/users?type=ActiveConfirmedUsers`, all
+  pages. Used by `find_owner` and by the setup script. New scope:
+  `ZohoCRM.users.READ`.
+- Each record has an `owner_id`, sent as `Owner: {"id": ...}` only when it is
+  created. An update never sends it, and it is left out of the fingerprint, so
+  notes written before this change are not sent again.
+- The writer asks once per note, after the first policy check and before the first
+  save, using `note.author`. No match or not active: `CrmSetupError`, answered as
+  409 with "Nothing was saved this time", and a "failed" entry in the audit log.
+- `scripts/zoho_connect.py`: `choose_users()` lists the active users and asks who
+  each app user is. A skipped one is saved as blank, so no old match stays.
+- When each salesperson has their own Zoho login, `find_owner` can ask Zoho for
+  `type=CurrentUser` instead of reading the settings. Nothing else has to change.
+- Not tried live. Zoho's page on creating records does not mention the owner, or
+  whether Zoho emails the new owner. After the first live write, open the deal
+  and check both.
 
 **As built, CRM fit 3b (find the contact), 2026-12-31.**
 - `find_contacts(text, email, account_id)` in `crm.py`, on both clients: reads

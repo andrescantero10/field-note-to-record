@@ -52,6 +52,7 @@ EXTRACTION = check_model_output(NOTE, ANSWER, PRODUCTS)
 NAMES = ["account", "contact", "email", "phone", "subject", "due", "arms", "gripper", "promise"]
 CLOCK = lambda: datetime(2026, 11, 16, 15, 0, tzinfo=timezone.utc)
 REP = "sales_rep"
+HIS = {"owner_id": "mock-user-sales_rep"}  # what the app creates belongs to the note's author
 
 
 class App:
@@ -123,18 +124,18 @@ def test_a_reviewed_note_is_written_as_four_linked_records(app):
 
     result = app.writer.write_note(note_id, REP)
 
-    assert app.crm.calls == ["save_account", "save_contact", "save_deal", "create_task"]
+    assert app.crm.calls == ["find_owner", "save_account", "save_contact", "save_deal", "create_task"]
     (account,) = app.crm.records("Accounts")
     (contact,) = app.crm.records("Contacts")
     (deal,) = app.crm.records("Deals")
     (task,) = app.crm.records("Tasks")
-    assert account.fields == {"name": "Bayside Packaging"}
-    assert contact.fields == {"name": "Dana", "email": None, "phone": None, "account_id": account.id}
+    assert account.fields == {"name": "Bayside Packaging"} | HIS
+    assert contact.fields == {"name": "Dana", "email": None, "phone": None, "account_id": account.id} | HIS
     assert deal.fields == {"name": "Bayside Packaging - 2026-11-16", "account_id": account.id,
-                           "contact_id": contact.id, "lead_source": None}
+                           "contact_id": contact.id, "lead_source": None} | HIS
     # "Friday" is already in the subject, so it is not repeated, and no date is sent.
     assert task.fields == {"subject": "Call her Friday", "due_date": None, "deal_id": deal.id,
-                           "contact_id": contact.id}
+                           "contact_id": contact.id} | HIS
 
     assert result.records == (
         WrittenRecord("account", account.id, "written"),
@@ -464,7 +465,7 @@ def test_a_change_after_a_failed_write_updates_the_same_record(app, monkeypatch)
 
     (account_after,) = app.crm.records("Accounts")  # still one account
     assert account_after.id == account_before.id
-    assert account_after.fields == {"name": "Bayside Packaging LLC"}
+    assert account_after.fields == {"name": "Bayside Packaging LLC"} | HIS
     assert [r.result for r in result.records] == ["updated", "already written", "written", "written"]
     assert fields_of(app, "Deals")[0]["name"] == "Bayside Packaging LLC - 2026-11-16"
 
@@ -475,7 +476,7 @@ def test_a_written_note_cannot_change_any_more(app):
     from fieldnote.candidates import NoteLocked
     with pytest.raises(NoteLocked):
         app.store.edit_value(c["account"].id, REP, "Changed after writing")
-    assert fields_of(app, "Accounts") == [{"name": "Bayside Packaging"}]
+    assert fields_of(app, "Accounts") == [{"name": "Bayside Packaging"} | HIS]
 
 
 def test_hostile_text_is_written_as_plain_text(app):
@@ -488,7 +489,7 @@ def test_hostile_text_is_written_as_plain_text(app):
 
     app.writer.write_note(c["account"].note_id, REP)
 
-    assert fields_of(app, "Accounts") == [{"name": text}]
+    assert fields_of(app, "Accounts") == [{"name": text} | HIS]
     assert app.writer.write_note(c["account"].note_id, REP).records[0].result == "already written"
 
 

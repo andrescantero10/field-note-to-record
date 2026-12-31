@@ -97,7 +97,8 @@ sequenceDiagram
     Note over W: an existing customer is linked, never sent;<br/>an existing contact only gets an empty email or phone filled in
     loop account, contact, deal, task
         W->>W: policy check (crm.upsert, yellow: author only)
-        W->>CRM: save once; remember the CRM id
+        W->>CRM: before the first save only: which CRM user is the author?
+        W->>CRM: save once, owned by that user if new; remember the CRM id
     end
     W->>Store: lock the note
 ```

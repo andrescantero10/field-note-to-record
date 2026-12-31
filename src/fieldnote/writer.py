@@ -21,6 +21,8 @@ Rules enforced here:
 - Nothing is written twice. The CRM id of each record is remembered in the
   crm_links table. A repeat finds the link and either does nothing (same
   content) or updates that same record (changed content).
+- What is created belongs to the note's author. Their CRM user is looked up
+  before the first save, so if there is none, nothing is saved.
 - After everything is written, the note is locked.
 
 What is not sent: prices, promises, and the deal's products. They stay in the app.
@@ -40,7 +42,8 @@ import os
 import re
 import sqlite3
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from functools import cache
 from datetime import date, datetime, timezone
 
 from fieldnote.audit import AuditLog
@@ -109,7 +112,9 @@ def _fingerprint(record: object) -> str:
     """A short, fixed-length summary of a record's content. Two records have
     the same fingerprint only if their content is the same."""
     fields = asdict(record)
-    fields.pop("lead_source", None)  # sent only with a new deal, so never a reason to update
+    # Sent only when a record is created, so never a reason to update it.
+    fields.pop("lead_source", None)
+    fields.pop("owner_id", None)
     if isinstance(fields.get("due_date"), date):
         fields["due_date"] = fields["due_date"].isoformat()
     text = json.dumps([type(record).__name__, fields], sort_keys=True)
@@ -266,15 +271,20 @@ class Writer:
             self._store.candidates(note_id), choice is not None or created_before,
             contact_choice is not None or self._link(note_id, "contact") is not None)
 
+        @cache  # asked once for the whole note, right before the first save
+        def owner() -> str:
+            return self._crm.find_owner(note.author)
+
         written = []
         if created_before or choice.crm_id is None:
-            account = self._write_one(note, actor, "account", Account(review.account_name))
+            account = self._write_one(note, actor, "account", Account(review.account_name), owner)
             if not note.locked:
                 self._store.account_was_created(note_id, account.crm_id, actor)
         else:
             account = WrittenRecord("account", choice.crm_id, EXISTING)
         written.append(account)
-        contact, lead_source = self._write_contact(note, actor, review, contact_choice, account.crm_id)
+        contact, lead_source = self._write_contact(note, actor, review, contact_choice, account.crm_id,
+                                                   owner)
         written.append(contact)
 
         deal_id = None
@@ -284,13 +294,14 @@ class Writer:
             deal = self._write_one(
                 note, actor, "deal",
                 Deal(name, account_id=account.crm_id, contact_id=contact.crm_id, lead_source=lead_source),
+                owner,
             )
             written.append(deal)
             deal_id = deal.crm_id
 
         if review.task_subject is not None:
             written.append(
-                self._write_one(note, actor, "task", _task(review, deal_id, contact.crm_id))
+                self._write_one(note, actor, "task", _task(review, deal_id, contact.crm_id), owner)
             )
 
         self._store.lock_note(note_id, actor)
@@ -308,11 +319,11 @@ class Writer:
         ).fetchone()
 
     def _write_contact(self, note: Note, actor: str, review: _Reviewed, choice: ContactChoice | None,
-                       account_id: str) -> tuple[WrittenRecord, str | None]:
+                       account_id: str, owner: Callable[[], str]) -> tuple[WrittenRecord, str | None]:
         """The contact's record, and the lead source its new deal should copy."""
         if self._link(note.id, "contact") is not None or choice.crm_id is None:
             contact = Contact(review.contact_name, email=review.email, phone=review.phone, account_id=account_id)
-            record = self._write_one(note, actor, "contact", contact)
+            record = self._write_one(note, actor, "contact", contact, owner)
             if not note.locked:
                 self._store.contact_was_created(note.id, review.contact_name, record.crm_id, actor)
             return record, None
@@ -321,6 +332,7 @@ class Writer:
         if note.locked:  # already done; nothing to read or fill in again
             return WrittenRecord("contact", choice.crm_id, EXISTING_CONTACT), None
         try:
+            owner()  # the deal and the task will need it: find out before saving anything
             done = self._crm.fill_contact(choice.crm_id, review.email, review.phone)
         except CrmError:
             self._audit.append(actor, ACTION, "failed", {"note_id": note.id, "kind": "contact"})
@@ -341,7 +353,8 @@ class Writer:
         if not decision.allowed:
             raise ActionRefused(decision)
 
-    def _write_one(self, note: Note, actor: str, kind: str, record: object) -> WrittenRecord:
+    def _write_one(self, note: Note, actor: str, kind: str, record: object,
+                   owner: Callable[[], str]) -> WrittenRecord:
         """Policy check, then at most one CRM call, then remember the link."""
         self._require_allowed(note, actor, kind)
 
@@ -354,6 +367,7 @@ class Writer:
 
         existing_id = None if link is None else link[0]
         try:
+            record = replace(record, owner_id=owner())
             if kind == "account":
                 crm_id = self._crm.save_account(record, existing_id)
             elif kind == "contact":

@@ -1,9 +1,9 @@
 """CRM adapter: the only module that will talk to Zoho CRM.
 
-It offers five actions that write, and two that only look:
+It offers five actions that write, and three that only look:
 
     save_account    save_contact    fill_contact    save_deal    create_task
-    find_accounts   find_contacts
+    find_accounts   find_contacts   find_owner
 
 There is deliberately no action for quotes or invoices, none that sends
 anything to a customer, and none that deletes a record.
@@ -26,6 +26,10 @@ code. They are in zoho_names.json, so a renamed stage is a one-line edit there.
 Every time it connects, ZohoCrm also asks Zoho how it is set up now. If a name
 in that file is gone, or Zoho requires a field the app may leave blank, it stops
 before any record is sent. It only reads the setup and never changes it.
+
+A new record belongs to the CRM user in its owner_id. The caller gets that id
+from find_owner, for the person using the app. An update never sends an owner:
+someone may have given the record to another person since.
 
 The mock copies the real CRM where it matters for our code:
 - A contact's email is unique. Creating a contact whose email someone already
@@ -96,9 +100,11 @@ def _optional_text(name: str, value: object) -> None:
 @dataclass(frozen=True)
 class Account:
     name: str
+    owner_id: str | None = None  # here and below: used only when the record is created
 
     def __post_init__(self) -> None:
         _text("name", self.name)
+        _optional_text("owner_id", self.owner_id)
 
 
 @dataclass(frozen=True)
@@ -107,9 +113,11 @@ class Contact:
     email: str | None = None
     phone: str | None = None
     account_id: str | None = None
+    owner_id: str | None = None
 
     def __post_init__(self) -> None:
         _text("name", self.name)
+        _optional_text("owner_id", self.owner_id)
         _optional_text("email", self.email)
         _optional_text("phone", self.phone)
         _optional_text("account_id", self.account_id)
@@ -121,9 +129,11 @@ class Deal:
     account_id: str | None = None
     contact_id: str | None = None
     lead_source: str | None = None  # copied from the contact, only when the deal is created
+    owner_id: str | None = None
 
     def __post_init__(self) -> None:
         _text("name", self.name)
+        _optional_text("owner_id", self.owner_id)
         _optional_text("account_id", self.account_id)
         _optional_text("contact_id", self.contact_id)
         _optional_text("lead_source", self.lead_source)
@@ -135,9 +145,11 @@ class Task:
     due_date: date | None = None
     deal_id: str | None = None
     contact_id: str | None = None
+    owner_id: str | None = None
 
     def __post_init__(self) -> None:
         _text("subject", self.subject)
+        _optional_text("owner_id", self.owner_id)
         # A datetime is also a date in Python, so it is ruled out by name.
         if self.due_date is not None and (
             not isinstance(self.due_date, date) or isinstance(self.due_date, datetime)
@@ -263,6 +275,10 @@ class CrmClient(Protocol):
         """People with that email or a similar name, closest first. Changes nothing."""
         ...
 
+    def find_owner(self, app_user: str) -> str:
+        """The CRM id of the person app_user is. CrmSetupError if there is none."""
+        ...
+
 
 # --- The mock --------------------------------------------------------------------------------
 
@@ -368,17 +384,22 @@ class MockCrm:
         fields = asdict(record)
         if isinstance(fields.get("due_date"), date):
             fields["due_date"] = fields["due_date"].isoformat()
-        text = json.dumps(fields)
+        owner_id = fields.pop("owner_id")
         if existing_id is not None:
             self._require(existing_id, module)
+            # Like Zoho, which is not sent the owner again: whoever has it keeps it.
+            owner_id = self.get(existing_id).fields.get("owner_id")
+        if owner_id is not None:
+            fields["owner_id"] = owner_id
+        if existing_id is not None:
             self._conn.execute(
                 "UPDATE mock_crm_records SET fields = ?, email_key = ? WHERE number = ?",
-                (text, email_key, _number(existing_id)),
+                (json.dumps(fields), email_key, _number(existing_id)),
             )
             return existing_id
         cursor = self._conn.execute(
             "INSERT INTO mock_crm_records (module, email_key, fields) VALUES (?, ?, ?)",
-            (module, email_key, text),
+            (module, email_key, json.dumps(fields)),
         )
         return f"{_ID_PREFIX}{cursor.lastrowid}"
 
@@ -418,6 +439,10 @@ class MockCrm:
                 (json.dumps(fields), fields["email"].lower() if fields["email"] else None,
                  _number(contact_id)))
         return FilledContact(tuple(new), fields.get("lead_source"))
+
+    def find_owner(self, app_user: str) -> str:
+        self._remember("find_owner")
+        return f"mock-user-{app_user}"
 
     def _require_free_email(self, email: str, contact_id: str | None) -> None:
         """Refuse an email that belongs to someone other than contact_id."""
@@ -465,7 +490,15 @@ API_VERSION = "v8"
 DEFAULT_ACCOUNTS_URL = "https://accounts.zoho.com"
 LIVE_SETTINGS = ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN", "ZOHO_ALLOWED_ORG_ID")
 FORBIDDEN_ORG_TYPE = "production"
+
+# Which Zoho user each app user is: ZOHO_USER_SALES_REP=<Zoho user id>.
+USER_SETTING = "ZOHO_USER_"
+
+# Zoho's own name for the owner of any record. Not in the names file, because
+# nobody can rename or remove it.
+OWNER = "Owner"
 TIMEOUT_SECONDS = 20
+MAX_USER_PAGES = 10  # of 200 users each
 
 
 # --- The names Zoho uses ---
@@ -632,6 +665,62 @@ def developer_api_domain(api_domain: str) -> str:
     return "https://developer." + host.split(".", 1)[1]
 
 
+def _ask(http: httpx2.Client, api: str, access_token: str, path: str, query: dict[str, str],
+         purpose: str) -> Any:
+    """One read-only question to Zoho. None: it has nothing to show."""
+    try:
+        response = http.get(f"{api}/crm/{API_VERSION}/{path}", params=query,
+                            headers={"Authorization": f"Zoho-oauthtoken {access_token}"})
+    except httpx2.HTTPError:
+        raise CrmError(f"could not reach Zoho to {purpose}") from None
+    if response.status_code == 204:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if response.status_code in (401, 403):
+        code = body.get("code") if isinstance(body, dict) else None
+        raise CrmSetupError(f"the app may not {purpose} ({code or 'no code'}); "
+                            "run scripts/zoho_connect.py again to give it that permission")
+    if response.status_code != 200:
+        raise CrmSetupError(f"could not {purpose} (HTTP {response.status_code})")
+    return body
+
+
+@dataclass(frozen=True)
+class ZohoUser:
+    id: str
+    name: str
+    email: str
+
+
+def list_users(api_domain: str, access_token: str,
+               http: httpx2.Client | None = None) -> tuple[ZohoUser, ...]:
+    """The active users of the org a token belongs to."""
+    http = http or httpx2.Client(timeout=TIMEOUT_SECONDS)
+    api = _check_zoho_url(api_domain, "api", "Zoho's API address")
+    users = []
+    for page in range(1, MAX_USER_PAGES + 1):
+        answer = _ask(http, api, access_token, "users",
+                      {"type": "ActiveConfirmedUsers", "page": str(page), "per_page": "200"},
+                      "read the users in Zoho")
+        if answer is None:
+            break
+        try:
+            for user in answer["users"]:
+                if not user["id"].isdigit():
+                    raise ValueError
+                if user["status"] == "active":
+                    users.append(ZohoUser(user["id"], str(user["full_name"]), str(user.get("email") or "")))
+            more = answer["info"]["more_records"]
+        except (KeyError, TypeError, AttributeError, ValueError):
+            raise CrmError("Zoho's list of users was unreadable") from None
+        if not more:
+            break
+    return tuple(users)
+
+
 def _setup_problems(names: ZohoNames, layouts: dict[str, list[dict[str, Any]]],
                     pipelines: dict[str, list[dict[str, Any]]]) -> list[str]:
     """Compare the names file with Zoho's setup, in plain words. Empty: it matches.
@@ -653,7 +742,7 @@ def _setup_problems(names: ZohoNames, layouts: dict[str, list[dict[str, Any]]],
             for name, field in fields.items():
                 required = field.get("required") or field.get("system_mandatory")
                 # Zoho fills in the owner, and any field the API may not set.
-                zoho_fills = name == "Owner" or (field.get("operation_type") or {}).get("api_create") is False
+                zoho_fills = name == OWNER or (field.get("operation_type") or {}).get("api_create") is False
                 if required and not zoho_fills and name not in always_sent:
                     problems.append(f"Zoho now requires {name} on {module}{where}, "
                                     "which the app does not always fill in")
@@ -684,8 +773,10 @@ class ZohoCrm:
                  allowed_org_id: str, accounts_url: str = DEFAULT_ACCOUNTS_URL,
                  api_domain: str | None = None,
                  http: httpx2.Client | None = None,
-                 names: ZohoNames | None = None) -> None:
+                 names: ZohoNames | None = None,
+                 users: Mapping[str, str] | None = None) -> None:
         self._names = names or load_zoho_names()
+        self._users = dict(users or {})  # app user -> Zoho user id
         # api_domain overrides the address Zoho's token answer gives. Needed
         # for Developer Edition orgs, which Zoho serves from developer.zohoapis.
         self._api_override = (_check_zoho_url(api_domain, "api", "ZOHO_API_DOMAIN")
@@ -761,26 +852,19 @@ class ZohoCrm:
         return self._read(f"settings/{what}", query, "read how Zoho is set up")
 
     def _read(self, path: str, query: dict[str, str], purpose: str) -> Any:
-        """One read-only question. None: Zoho has nothing to show."""
-        try:
-            response = self._http.get(
-                f"{self._api}/crm/{API_VERSION}/{path}", params=query,
-                headers={"Authorization": f"Zoho-oauthtoken {self._access_token}"})
-        except httpx2.HTTPError:
-            raise CrmError(f"could not reach Zoho to {purpose}") from None
-        if response.status_code == 204:
-            return None
-        try:
-            body = response.json()
-        except ValueError:
-            body = None
-        if response.status_code in (401, 403):
-            code = body.get("code") if isinstance(body, dict) else None
-            raise CrmSetupError(f"the app may not {purpose} ({code or 'no code'}); "
-                                "run scripts/zoho_connect.py again to give it that permission")
-        if response.status_code != 200:
-            raise CrmSetupError(f"could not {purpose} (HTTP {response.status_code})")
-        return body
+        return _ask(self._http, self._api, self._access_token, path, query, purpose)
+
+    def find_owner(self, app_user: str) -> str:
+        if not self._connected:
+            raise CrmError("not connected to Zoho; connect() must succeed first")
+        user_id = self._users.get(app_user)
+        if not user_id:
+            raise CrmSetupError(f"no Zoho user is set for {app_user}; run scripts/zoho_connect.py again")
+        # Asked every time: someone who left the company must not get new records.
+        if user_id not in {u.id for u in list_users(self._api, self._access_token, self._http)}:
+            raise CrmSetupError(f"the Zoho user set for {app_user} is not active; "
+                                "run scripts/zoho_connect.py again")
+        return user_id
 
     def find_accounts(self, text: str) -> tuple[AccountMatch, ...]:
         words = _search_words(text)
@@ -906,17 +990,20 @@ class ZohoCrm:
         if not isinstance(record, expected):
             raise TypeError(f"{action} needs a {expected.__name__}")
 
-    def _save(self, module: str, fields: dict[str, Any], existing_id: str | None) -> str:
+    def _save(self, module: str, fields: dict[str, Any], existing_id: str | None,
+              owner_id: str | None = None) -> str:
         if existing_id is not None:
             if not isinstance(existing_id, str) or not existing_id.isdigit():
                 raise CrmError(f"{existing_id!r} is not a Zoho record id")
             return self._call("PUT", f"{module}/{existing_id}", {"data": [fields]})
+        if owner_id is not None:  # without one, Zoho uses the login the app is connected with
+            fields = {**fields, OWNER: {"id": owner_id}}
         return self._call("POST", module, {"data": [fields]})
 
     def save_account(self, account: Account, existing_id: str | None = None) -> str:
         self._check(account, Account, "save_account")
         zoho = self._names.fields[ACCOUNTS]
-        return self._save(ACCOUNTS, {zoho["name"]: account.name}, existing_id)
+        return self._save(ACCOUNTS, {zoho["name"]: account.name}, existing_id, account.owner_id)
 
     def save_contact(self, contact: Contact, existing_id: str | None = None) -> str:
         self._check(contact, Contact, "save_contact")
@@ -933,7 +1020,7 @@ class ZohoCrm:
             fields[zoho["account"]] = {"id": contact.account_id}
         # A plain create, never Zoho's "upsert": that would overwrite whoever
         # already has the email. Zoho refuses the duplicate instead.
-        return self._save(CONTACTS, fields, existing_id)
+        return self._save(CONTACTS, fields, existing_id, contact.owner_id)
 
     def save_deal(self, deal: Deal, existing_id: str | None = None) -> str:
         self._check(deal, Deal, "save_deal")
@@ -950,7 +1037,7 @@ class ZohoCrm:
             fields[zoho["account"]] = {"id": deal.account_id}
         if deal.contact_id:
             fields[zoho["contact"]] = {"id": deal.contact_id}
-        return self._save(DEALS, fields, existing_id)
+        return self._save(DEALS, fields, existing_id, deal.owner_id)
 
     def create_task(self, task: Task) -> str:
         self._check(task, Task, "create_task")
@@ -963,7 +1050,7 @@ class ZohoCrm:
             fields["$se_module"] = DEALS  # Zoho's own marker: the link is to a deal
         if task.contact_id:
             fields[zoho["contact"]] = {"id": task.contact_id}
-        return self._save(TASKS, fields, None)
+        return self._save(TASKS, fields, None, task.owner_id)
 
 
 def crm_mode(env: Mapping[str, str]) -> str:
@@ -994,6 +1081,8 @@ def get_crm(env: Mapping[str, str], db_path: str | os.PathLike[str]) -> CrmClien
         refresh_token=env["ZOHO_REFRESH_TOKEN"], allowed_org_id=env["ZOHO_ALLOWED_ORG_ID"],
         accounts_url=env.get("ZOHO_ACCOUNTS_URL") or DEFAULT_ACCOUNTS_URL,
         api_domain=env.get("ZOHO_API_DOMAIN") or None,
+        users={key.removeprefix(USER_SETTING).lower(): user_id for key, user_id in env.items()
+               if key.startswith(USER_SETTING)},
     )
     try:
         client.connect()  # the org check, before any record can be sent

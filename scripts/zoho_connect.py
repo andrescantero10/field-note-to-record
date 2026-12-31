@@ -15,6 +15,8 @@ What it does:
     the code are not shown while you type)
   - trades the code for a refresh token at Zoho
   - shows you which org that token belongs to, and refuses a production org
+  - lists the active users of that org and asks which one each user of the app
+    is, so what they create belongs to them
   - after you confirm, saves the settings into .env (only you can read it)
 
 It never prints a secret or a token.
@@ -22,16 +24,21 @@ It never prints a secret or a token.
 
 import getpass
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
+from fieldnote.api import USERS
 from fieldnote.config import update_env_file
 from fieldnote.crm import (
     DEFAULT_ACCOUNTS_URL,
     FORBIDDEN_ORG_TYPE,
+    USER_SETTING,
     CrmError,
+    ZohoUser,
     describe_org,
     developer_api_domain,
     exchange_code,
+    list_users,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -40,13 +47,31 @@ ENV_FILE = ROOT / ".env"
 # Create, read and update records in the four modules the app writes. Read the
 # org, and read how Zoho is set up (layouts with their fields, and pipelines),
 # to check both before a write. Search, to find a customer before creating
-# one. No delete permission, and nothing else.
+# one. Read the users, to give a record its owner. No delete permission, and nothing else.
 SCOPES = ",".join(
     [f"ZohoCRM.modules.{m}.{op}" for m in ("accounts", "contacts", "deals", "tasks")
      for op in ("CREATE", "READ", "UPDATE")]
     + ["ZohoCRM.org.READ", "ZohoCRM.settings.layouts.READ", "ZohoCRM.settings.pipeline.READ",
-       "ZohoSearch.securesearch.READ"]
+       "ZohoSearch.securesearch.READ", "ZohoCRM.users.READ"]
 )
+
+
+def choose_users(users: tuple[ZohoUser, ...], ask: Callable[[str], str] = input) -> dict[str, str]:
+    """Ask which Zoho user each app user is. Returns the settings to save. An
+    app user left out is saved as blank, and cannot write to Zoho."""
+    print("What someone creates with the app will belong to their Zoho user. The active users:\n")
+    for number, user in enumerate(users, start=1):
+        print(f"  {number}. {user.name} ({user.email})")
+    print()
+    chosen = {}
+    for app_user in USERS:
+        while True:
+            answer = ask(f"Number of the Zoho user for {app_user!r} (press Enter for none): ").strip()
+            if not answer or (answer.isdecimal() and 1 <= int(answer) <= len(users)):
+                break
+            print("That number is not on the list.")
+        chosen[USER_SETTING + app_user.upper()] = users[int(answer) - 1].id if answer else ""
+    return chosen
 
 
 def main() -> int:
@@ -100,6 +125,12 @@ def main() -> int:
         print("Nothing was saved.")
         return 1
 
+    try:
+        app_users = choose_users(list_users(api_domain, tokens["access_token"]))
+    except CrmError as error:
+        print(f"{error}. Nothing was saved.")
+        return 1
+
     settings = {
         "ZOHO_CLIENT_ID": client_id,
         "ZOHO_CLIENT_SECRET": client_secret,
@@ -107,6 +138,7 @@ def main() -> int:
         "ZOHO_ALLOWED_ORG_ID": org["id"],
         "ZOHO_ACCOUNTS_URL": DEFAULT_ACCOUNTS_URL,
         "ZOHO_API_DOMAIN": api_domain,
+        **app_users,
     }
     if input("Switch the app to the live Zoho org now (ZOHO_MODE=live)? Type yes: ").strip().lower() == "yes":
         settings["ZOHO_MODE"] = "live"

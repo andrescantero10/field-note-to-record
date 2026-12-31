@@ -6,6 +6,7 @@ The CRM here is the mock. The live client's side is in test_zoho.py.
 
 import json
 import sqlite3
+from dataclasses import replace
 
 import pytest
 from test_writer import REP, App
@@ -47,7 +48,7 @@ def note_for_bayside(app, *people, email=None, phone=None):
     people are the contacts already in the CRM; those with no account of
     their own belong to that customer. Returns the note, account and people ids."""
     account = app.crm.save_account(Account("Bayside Packaging"))
-    ids = [app.crm.save_contact(Contact(p.name, p.email, p.phone, p.account_id or account)) for p in people]
+    ids = [app.crm.save_contact(replace(p, account_id=p.account_id or account)) for p in people]
     note_id = app.reviewed_note(choose=False)["account"].note_id
     if email:
         set_field(app, note_id, "contact.email", email)
@@ -265,7 +266,8 @@ def test_a_new_contact_is_created_even_beside_one_with_the_same_name(app):
     result = app.writer.write_note(note_id, REP)
     created = result.records[1]
     assert created.result == "written" and created.crm_id != other
-    assert person(app, created.crm_id) == {"name": "Dana", "email": EMAIL, "phone": None, "account_id": account}
+    assert person(app, created.crm_id) == {"name": "Dana", "email": EMAIL, "phone": None, "account_id": account,
+                                           "owner_id": "mock-user-sales_rep"}
     assert app.store.contact_choice(note_id) == ContactChoice(created.crm_id, "Dana", None, None, None, True)
 
 

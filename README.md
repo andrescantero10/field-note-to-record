@@ -58,7 +58,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,631 tests, about 17 seconds
+pytest                      # 1,658 tests, about 17 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -88,7 +88,8 @@ to a real Zoho CRM **test** org instead:
 3. Run the helper and follow its prompts. It asks for the Client ID, the
    Client Secret and a one-time code (the secret and code are hidden while you
    type), shows which org the token belongs to, refuses a production org, and
-   saves everything to `.env`:
+   saves everything to `.env`. It also lists the org's active users and asks
+   which one each user of the app is, so what they create belongs to them:
 
    ```bash
    python scripts/zoho_connect.py
@@ -98,8 +99,9 @@ to a real Zoho CRM **test** org instead:
    named "New Deal", or put your own names in `src/fieldnote/zoho_names.json`.
    Zoho refuses a deal whose stage is not in its pipeline.
 
-If you connected before the setup check and the customer search were added, run
-the helper again: they need three more read-only permissions.
+If you connected before the setup check, the customer search and the record
+owner were added, run the helper again: they need four more read-only
+permissions, and it has to ask who is who.
 
 From then on the app checks the org every time it connects and refuses to
 start or write if it is not the approved test org. It also compares Zoho's
@@ -240,6 +242,10 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
   saved, so a new number has to be changed in the CRM by hand.
 - A new deal copies the lead source of an existing contact. With a new contact
   the deal has none. The contact search is not yet tried on a real org.
+- What the app creates belongs to the Zoho user of whoever wrote the note. What
+  was already in Zoho keeps its owner. Someone with no active Zoho user gets a
+  message and nothing is saved. Zoho's page on creating records does not say how
+  to set an owner, so this still has to be confirmed on a real org.
 - A crash in the instant between the CRM saving a record and the app
   remembering it could duplicate that record on retry.
 - Sent: account, contact, deal and follow-up task. Products, promises and
@@ -262,8 +268,7 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Next steps
 
-1. Fit the way a real sales CRM is set up: make the visiting salesperson the owner, ask for the
-   billing and shipping addresses, and take discounts off a line instead of the
+1. Fit the way a real sales CRM is set up: ask for the billing and shipping addresses, and take discounts off a line instead of the
    whole quote.
 2. The approval screen: ask, approve and decline on the phone page. The rules
    behind it are built.

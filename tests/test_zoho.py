@@ -25,11 +25,13 @@ from fieldnote.crm import (
     Deal,
     DuplicateContact,
     FilledContact,
+    ZohoUser,
     Task,
     ZohoCrm,
     describe_org,
     exchange_code,
     get_crm,
+    list_users,
     load_zoho_names,
 )
 from fieldnote.extraction import check_model_output
@@ -91,6 +93,9 @@ class FakeZoho:
         self.pipelines = {"73": [pipeline(name, *stages) for name, stages in PIPELINES.items()]}
         self.accounts = []      # what a search can find
         self.contacts = []
+        self.users = [zoho_user(901, "Rita Rep"), zoho_user(902, "Omar Owner")]
+        self.users_per_page = 200
+        self.refuse_users = None     # (HTTP status, Zoho error code) for the list of users
         self.refuse_search = None    # (HTTP status, Zoho error code) for a search
         self.refuse_settings = None  # (HTTP status, Zoho error code) for the setup questions
 
@@ -107,6 +112,8 @@ class FakeZoho:
                                                        "type": self.org_type}]})
         if request.url.path.startswith(SETTINGS):
             return self.settings(request)
+        if request.url.path == "/crm/v8/users":
+            return self.list_users(request)
         if request.url.path.endswith("/search"):
             return self.search(request)
         if self.expire_next:
@@ -137,6 +144,18 @@ class FakeZoho:
             "code": "SUCCESS", "status": "success", "action": action, "message": "record added",
             "details": {"id": str(self.next_id), "Created_Time": "2026-12-05T10:00:00-05:00"},
         }]})
+
+    def list_users(self, request):
+        assert request.method == "GET"
+        if self.refuse_users:
+            status, code = self.refuse_users
+            return httpx2.Response(status, json={"code": code, "status": "error"})
+        query = dict(request.url.params)
+        assert query["type"] == "ActiveConfirmedUsers"
+        start = (int(query["page"]) - 1) * self.users_per_page
+        page = self.users[start:start + self.users_per_page]
+        more = len(self.users) > start + self.users_per_page
+        return httpx2.Response(200, json={"users": page, "info": {"more_records": more}})
 
     def search(self, request):
         assert request.method == "GET"
@@ -207,9 +226,15 @@ class FakeZoho:
                 and not r.url.path.startswith(SETTINGS) and not r.url.path.endswith("/search")]
 
 
-def make_client(zoho, allowed_org_id=ORG_ID, names=None):
+def zoho_user(number, name, status="active"):
+    return {"id": str(number), "full_name": name, "email": f"u{number}@test.example", "status": status,
+            "confirm": True, "role": {"name": "Rep", "id": "1"}}
+
+
+def make_client(zoho, allowed_org_id=ORG_ID, names=None, users=None):
     return ZohoCrm(client_id="client-id-1", client_secret="client-secret-XYZ",
                    refresh_token="refresh-token-ABC", allowed_org_id=allowed_org_id, names=names,
+                   users={"sales_rep": "901", "owner": "902"} if users is None else users,
                    http=httpx2.Client(transport=httpx2.MockTransport(zoho)))
 
 
@@ -386,20 +411,20 @@ def test_the_app_writes_these_fields_and_no_others(crm, zoho):
     # Every record as full as it can be, new and updated. Zoho works out
     # amounts, costs, commissions and regions itself; the app must not.
     for existing_id in (None, "5551234"):
-        crm.save_account(Account("A"), existing_id)
-        crm.save_contact(Contact("Priya Shah", "p@x.example", "555-0142", "1001"), existing_id)
-        crm.save_deal(Deal("D", "1001", "1002", "Trade Show"), existing_id)
-    crm.create_task(Task("T", date(2026, 11, 20), "1003", "1002"))
+        crm.save_account(Account("A", "901"), existing_id)
+        crm.save_contact(Contact("Priya Shah", "p@x.example", "555-0142", "1001", "901"), existing_id)
+        crm.save_deal(Deal("D", "1001", "1002", "Trade Show", "901"), existing_id)
+    crm.create_task(Task("T", date(2026, 11, 20), "1003", "1002", "901"))
 
     sent = {}
     for _, path, body in zoho.record_calls():
         sent.setdefault(path.split("/")[3], set()).update(body["data"][0])
         assert "trigger" not in body  # left out, so Zoho runs its own rules as for any save
     assert sent == {
-        "Accounts": {"Account_Name"},
-        "Contacts": {"First_Name", "Last_Name", "Email", "Phone", "Account_Name"},
-        "Deals": {"Deal_Name", "Pipeline", "Stage", "Account_Name", "Contact_Name", "Lead_Source"},
-        "Tasks": {"Subject", "Due_Date", "What_Id", "$se_module", "Who_Id"},
+        "Accounts": {"Account_Name", "Owner"},
+        "Contacts": {"First_Name", "Last_Name", "Email", "Phone", "Account_Name", "Owner"},
+        "Deals": {"Deal_Name", "Pipeline", "Stage", "Account_Name", "Contact_Name", "Lead_Source", "Owner"},
+        "Tasks": {"Owner", "Subject", "Due_Date", "What_Id", "$se_module", "Who_Id"},
     }
 
 
@@ -660,14 +685,18 @@ def test_a_token_that_may_not_read_the_setup_says_what_to_do(zoho, status, code)
     assert "scripts/zoho_connect.py" in message and code in message
 
 
-def test_the_setup_script_asks_for_what_the_check_needs():
+def setup_script():
     path = NAMES_PATH.parents[2] / "scripts" / "zoho_connect.py"
     spec = importlib.util.spec_from_file_location("zoho_connect", path)
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
-    scopes = script.SCOPES.split(",")
+    return script
+
+
+def test_the_setup_script_asks_for_what_the_check_needs():
+    scopes = setup_script().SCOPES.split(",")
     assert {"ZohoCRM.settings.layouts.READ", "ZohoCRM.settings.pipeline.READ",
-            "ZohoSearch.securesearch.READ"} <= set(scopes)
+            "ZohoSearch.securesearch.READ", "ZohoCRM.users.READ"} <= set(scopes)
     # Outside the four kinds of record it writes, the app may only read.
     assert all(s.endswith(".READ") for s in scopes if not s.startswith("ZohoCRM.modules."))
     assert not any("DELETE" in s or s.endswith(".ALL") for s in scopes)
@@ -899,6 +928,97 @@ def test_only_a_new_deal_gets_a_lead_source(crm, zoho):
     assert ["Lead_Source" in body["data"][0] for _, _, body in zoho.record_calls()] == [True, False, False]
 
 
+# --- The owner of what the app creates -----------------------------------------------------------
+
+
+def test_each_app_user_is_matched_to_a_zoho_user(crm):
+    assert (crm.find_owner("sales_rep"), crm.find_owner("owner")) == ("901", "902")
+
+
+@pytest.mark.parametrize("users", [{}, {"owner": "902"}, {"sales_rep": ""}])
+def test_an_app_user_with_no_match_is_a_setup_problem(zoho, users):
+    client = make_client(zoho, users=users)
+    client.connect()
+    with pytest.raises(CrmSetupError, match="no Zoho user is set for sales_rep.*zoho_connect.py"):
+        client.find_owner("sales_rep")
+
+
+@pytest.mark.parametrize("left", [[], [zoho_user(902, "Omar Owner")], [zoho_user(901, "Rita Rep", "inactive")]])
+def test_a_zoho_user_who_is_not_active_is_a_setup_problem(crm, zoho, left):
+    zoho.users = left
+    with pytest.raises(CrmSetupError, match="the Zoho user set for sales_rep is not active") as caught:
+        crm.find_owner("sales_rep")
+    assert "901" not in str(caught.value) and "Rita" not in str(caught.value)
+
+
+def test_a_user_on_a_later_page_is_found(crm, zoho):
+    zoho.users = [zoho_user(n, "Someone") for n in range(100, 105)] + zoho.users
+    zoho.users_per_page = 2
+    assert crm.find_owner("owner") == "902"
+
+
+@pytest.mark.parametrize("status, code", [(401, "OAUTH_SCOPE_MISMATCH"), (403, "NO_PERMISSION")])
+def test_a_missing_permission_to_read_users_says_what_to_do(crm, zoho, status, code):
+    zoho.refuse_users = (status, code)
+    with pytest.raises(CrmSetupError, match="scripts/zoho_connect.py"):
+        crm.find_owner("sales_rep")
+
+
+def test_an_unreadable_list_of_users_is_an_error(crm, zoho):
+    for bad in ({"full_name": "No id"}, zoho_user("x", "Rita"), "Rita"):
+        zoho.users = [bad]
+        with pytest.raises(CrmError, match="unreadable"):
+            crm.find_owner("sales_rep")
+
+
+def test_the_owner_is_sent_only_when_a_record_is_created(crm, zoho):
+    for existing_id in (None, "5551234"):
+        crm.save_account(Account("A", "901"), existing_id)
+        crm.save_contact(Contact("Dana", owner_id="901"), existing_id)
+        crm.save_deal(Deal("D", owner_id="901"), existing_id)
+    crm.create_task(Task("T", owner_id="901"))
+    calls = zoho.record_calls()
+    assert [body["data"][0].get("Owner") for method, _, body in calls if method == "POST"] == [{"id": "901"}] * 4
+    assert not any("Owner" in body["data"][0] for method, _, body in calls if method == "PUT")
+
+
+def test_finding_the_owner_needs_a_connection(zoho):
+    with pytest.raises(CrmError, match="not connected"):
+        make_client(zoho).find_owner("sales_rep")
+    assert zoho.requests == []
+
+
+def test_list_users_for_the_setup_script(zoho):
+    zoho.users.append(zoho_user(903, "Gone", "inactive"))
+    http = httpx2.Client(transport=httpx2.MockTransport(zoho))
+    assert list_users(API, "access-token-1", http) == (
+        ZohoUser("901", "Rita Rep", "u901@test.example"), ZohoUser("902", "Omar Owner", "u902@test.example"))
+    with pytest.raises(CrmError, match="Zoho's own servers"):
+        list_users("https://evil.example.com", "access-token-1", http)
+
+
+def test_the_setup_script_asks_who_each_app_user_is(capsys):
+    script = setup_script()
+    users = (ZohoUser("901", "Rita Rep", "r@test.example"), ZohoUser("902", "Omar Owner", "o@test.example"))
+    answers = iter(["0", "3", "x", "2", ""])  # three answers that are not on the list, then Omar, then nobody
+    chosen = script.choose_users(users, ask=lambda prompt: next(answers))
+    # Nobody is saved as blank, so a match from an earlier run does not stay.
+    assert chosen == {"ZOHO_USER_SALES_REP": "902", "ZOHO_USER_OWNER": ""}
+    assert "Rita Rep" in capsys.readouterr().out
+
+
+def test_the_settings_say_who_each_app_user_is(monkeypatch, tmp_path, zoho):
+    real_client = httpx2.Client
+    monkeypatch.setattr(httpx2, "Client", lambda **kw: real_client(transport=httpx2.MockTransport(zoho)))
+    env = {"ZOHO_MODE": "live", "ZOHO_CLIENT_ID": "c", "ZOHO_CLIENT_SECRET": "client-secret-XYZ",
+           "ZOHO_REFRESH_TOKEN": "refresh-token-ABC", "ZOHO_ALLOWED_ORG_ID": ORG_ID,
+           "ZOHO_USER_SALES_REP": "902", "ZOHO_USER_OWNER": ""}
+    with get_crm(env, tmp_path / "x.db") as client:
+        assert client.find_owner("sales_rep") == "902"
+        with pytest.raises(CrmSetupError, match="no Zoho user is set for owner"):
+            client.find_owner("owner")
+
+
 # --- When Zoho says no -------------------------------------------------------------------------
 
 
@@ -1014,6 +1134,7 @@ def test_the_writer_sends_a_reviewed_note_to_zoho_once(crm, zoho, tmp_path):
     assert [m for m, _, _ in zoho.record_calls()] == ["POST", "POST", "POST", "POST"]
     assert [p for _, p, _ in zoho.record_calls()] == [
         "/crm/v8/Accounts", "/crm/v8/Contacts", "/crm/v8/Deals", "/crm/v8/Tasks"]
+    assert all(body["data"][0]["Owner"] == {"id": "901"} for _, _, body in zoho.record_calls())
     account_id, contact_id, deal_id, _ = [r.crm_id for r in first.records]
     assert zoho.record_calls()[2][2]["data"][0]["Account_Name"] == {"id": account_id}
     assert zoho.record_calls()[3][2]["data"][0]["What_Id"] == {"id": deal_id}
