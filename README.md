@@ -57,7 +57,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,413 tests, about 17 seconds
+pytest                      # 1,460 tests, about 17 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -97,8 +97,14 @@ to a real Zoho CRM **test** org instead:
    named "New Deal", or put your own names in `src/fieldnote/zoho_names.json`.
    Zoho refuses a deal whose stage is not in its pipeline.
 
+If you connected before the setup check was added, run the helper again: the
+check needs two more read-only permissions.
+
 From then on the app checks the org every time it connects and refuses to
-start or write if it is not the approved test org.
+start or write if it is not the approved test org. It also compares Zoho's
+current pipelines, stages and fields with `zoho_names.json`. If something it
+needs is gone, or Zoho requires a field the app may leave blank, it says what
+changed and saves nothing.
 
 ## A five-minute demo
 
@@ -215,7 +221,11 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 - New deals go into the pipeline and first stage named in
   `src/fieldnote/zoho_names.json`, with no amount: the deal's products and
   prices stay in the app. Updating a deal never changes its stage. The new
-  pipeline and stage are tested against a fake Zoho, not yet a real org.
+  pipeline and stage, and the check of Zoho's setup, are tested against a fake
+  Zoho, not yet a real org.
+- The setup check covers every active Zoho layout, because Zoho's documentation
+  does not say which one a record from the app gets. It can stop a write that
+  would have worked.
 - The same note is never written twice, but a second note about the same
   company creates a second account (contacts are matched by email).
 - A crash in the instant between the CRM saving a record and the app
@@ -240,9 +250,10 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Next steps
 
-1. Fit the way a real sales CRM is set up: check Zoho's stages and required
-   fields before writing, look for an existing customer before creating one,
-   and take discounts off a line instead of the whole quote.
+1. Fit the way a real sales CRM is set up: look for an existing customer before
+   creating one, make the visiting salesperson the owner, ask for the billing
+   and shipping addresses, and take discounts off a line instead of the whole
+   quote.
 2. The approval screen: ask, approve and decline on the phone page. The rules
    behind it are built.
 3. Audit log export.

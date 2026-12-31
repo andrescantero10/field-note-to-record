@@ -59,7 +59,7 @@ from fieldnote.llm import ModelProvider
 from fieldnote.policy import ActionRefused, PolicyEngine, Rule
 from fieldnote.policy_table import POLICY_TABLE
 from fieldnote.quotes import QuoteStore, StoredQuote
-from fieldnote.writer import CrmError, Writer
+from fieldnote.writer import CrmError, CrmSetupError, Writer
 
 # The people who can use the prototype. "owner" is also the approver named in
 # the policy table.
@@ -269,6 +269,11 @@ def create_app(
     def crm_failed(request: Request, error: CrmError) -> JSONResponse:
         # A fixed message: the CRM's own text could contain a token or a URL.
         return _error(502, CRM_FAILED)
+
+    @app.exception_handler(CrmSetupError)
+    def crm_changed(request: Request, error: CrmSetupError) -> JSONResponse:
+        # Shown as it is: it only names fields, layouts, stages and pipelines.
+        return _error(409, f"{error}. Nothing was saved this time.")
 
     @app.exception_handler(NoCurrentPrice)
     def no_price(request: Request, error: NoCurrentPrice) -> JSONResponse:

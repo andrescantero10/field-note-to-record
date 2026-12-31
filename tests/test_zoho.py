@@ -4,6 +4,7 @@ httpx2.MockTransport answers every request in memory, the way Zoho's API v8
 documentation says Zoho answers. Nothing here touches the network.
 """
 
+import importlib.util
 import json
 from datetime import date
 
@@ -17,6 +18,7 @@ from fieldnote.crm import (
     Account,
     Contact,
     CrmError,
+    CrmSetupError,
     Deal,
     Task,
     ZohoCrm,
@@ -37,6 +39,37 @@ PIPELINES = {"Sales": ("New Deal", "Won", "Lost"), "Rentals": ("New Rental", "Re
 SECRETS = ("client-secret-XYZ", "refresh-token-ABC", "access-token-1", "access-token-2")
 
 
+SETTINGS = "/crm/v8/settings/"
+
+
+def field(api_name, required=False, **extra):
+    return {"api_name": api_name, "required": required, "system_mandatory": False, **extra}
+
+
+def layout(layout_id, *fields, name="Standard", status="active"):
+    return {"id": layout_id, "name": name, "status": status,
+            "sections": [{"type": "used", "fields": list(fields)}]}
+
+
+def standard_layouts():
+    """Zoho's setup as the app expects it, with a few fields the app does not use."""
+    return {
+        "Accounts": [layout("71", field("Account_Name", True), field("Website"), field("Owner", True))],
+        "Contacts": [layout("72", field("First_Name"), field("Last_Name", True), field("Email"),
+                            field("Phone"), field("Account_Name"))],
+        "Deals": [layout("73", field("Deal_Name", True), field("Pipeline", True), field("Stage", True),
+                         field("Account_Name"), field("Contact_Name"), field("Amount"))],
+        "Tasks": [layout("74", field("Subject", True), field("Due_Date"), field("What_Id"),
+                         field("Who_Id"))],
+    }
+
+
+def pipeline(name, *stages):
+    # What Zoho shows on screen can differ from what it stores.
+    return {"display_value": f"{name} (label)", "actual_value": name,
+            "maps": [{"display_value": f"{stage} (label)", "actual_value": stage} for stage in stages]}
+
+
 class FakeZoho:
     """Answers like Zoho. Records every request so tests can inspect it."""
 
@@ -48,6 +81,9 @@ class FakeZoho:
         self.refuse_next = None    # a Zoho error code for the next record call
         self.next_id = 1000
         self.down = False
+        self.layouts = standard_layouts()
+        self.pipelines = {"73": [pipeline(name, *stages) for name, stages in PIPELINES.items()]}
+        self.refuse_settings = None  # (HTTP status, Zoho error code) for the setup questions
 
     def __call__(self, request):
         self.requests.append(request)
@@ -60,6 +96,8 @@ class FakeZoho:
         if url == f"{API}/crm/v8/org":
             return httpx2.Response(200, json={"org": [{"id": self.org_id, "company_name": "Test Org",
                                                        "type": self.org_type}]})
+        if request.url.path.startswith(SETTINGS):
+            return self.settings(request)
         if self.expire_next:
             self.expire_next -= 1
             return httpx2.Response(401, json={"code": "INVALID_TOKEN", "status": "error"})
@@ -78,6 +116,18 @@ class FakeZoho:
             "code": "SUCCESS", "status": "success", "action": action, "message": "record added",
             "details": {"id": str(self.next_id), "Created_Time": "2026-12-05T10:00:00-05:00"},
         }]})
+
+    def settings(self, request):
+        assert request.method == "GET"  # the app only ever reads the setup
+        if self.refuse_settings:
+            status, code = self.refuse_settings
+            return httpx2.Response(status, json={"code": code, "status": "error"})
+        what, query = request.url.path.removeprefix(SETTINGS), dict(request.url.params)
+        if what == "layouts":
+            return httpx2.Response(200, json={"layouts": self.layouts[query["module"]]})
+        assert what == "pipeline"
+        found = self.pipelines.get(query["layout_id"])
+        return httpx2.Response(200, json={"pipeline": found}) if found else httpx2.Response(204)
 
     @staticmethod
     def check_deal(request):
@@ -109,7 +159,8 @@ class FakeZoho:
     def record_calls(self):
         """(method, path, body) of every call to the records API."""
         return [(r.method, r.url.path, json.loads(r.content)) for r in self.requests
-                if r.url.path.startswith("/crm/v8/") and r.url.path != "/crm/v8/org"]
+                if r.url.path.startswith("/crm/v8/") and r.url.path != "/crm/v8/org"
+                and not r.url.path.startswith(SETTINGS)]
 
 
 def make_client(zoho, allowed_org_id=ORG_ID, names=None):
@@ -140,7 +191,8 @@ def test_connect_checks_the_org_before_anything_else(zoho):
     org = client.connect()
 
     assert org == {"id": ORG_ID, "company_name": "Test Org", "type": "developer"}
-    assert [str(r.url) for r in zoho.requests] == [f"{ACCOUNTS}/oauth/v2/token", f"{API}/crm/v8/org"]
+    assert [str(r.url) for r in zoho.requests][:2] == [f"{ACCOUNTS}/oauth/v2/token", f"{API}/crm/v8/org"]
+    assert all(r.url.path.startswith(SETTINGS) for r in zoho.requests[2:])
     assert zoho.record_calls() == []
 
 
@@ -329,6 +381,9 @@ def test_a_new_name_in_the_file_is_the_name_sent(zoho, tmp_path):
         renamed["fields"][module] = {ours: f"X_{theirs}" for ours, theirs in fields.items()}
     # The fake Zoho reads these two by their usual names.
     renamed["fields"]["Deals"] |= {"pipeline": "Pipeline", "stage": "Stage"}
+    ids = {"Accounts": "71", "Contacts": "72", "Deals": "73", "Tasks": "74"}
+    zoho.layouts = {module: [layout(ids[module], *map(field, fields.values()))]
+                    for module, fields in renamed["fields"].items()}
     client = make_client(zoho, names=load_zoho_names(write_names(tmp_path, renamed)))
     client.connect()
 
@@ -346,15 +401,6 @@ def test_a_new_name_in_the_file_is_the_name_sent(zoho, tmp_path):
                              "X_Account_Name": {"id": "1001"}, "X_Contact_Name": {"id": "1002"}}]
     assert task["data"] == [{"X_Subject": "T", "X_Due_Date": "2026-11-20", "X_What_Id": {"id": "1003"},
                              "$se_module": "Deals", "X_Who_Id": {"id": "1002"}}]
-
-
-def test_a_stage_that_is_not_in_the_pipeline_is_refused_by_zoho(zoho, tmp_path):
-    names = shipped_names()
-    names["new_deal"]["stage"] = "New Rental"
-    client = make_client(zoho, names=load_zoho_names(write_names(tmp_path, names)))
-    client.connect()
-    with pytest.raises(CrmError, match="INVALID_DATA"):
-        client.save_deal(Deal("D"))
 
 
 def test_two_spaces_inside_a_stage_name_are_kept(tmp_path):
@@ -422,6 +468,187 @@ def test_a_names_file_that_cannot_be_read_is_refused(tmp_path, text):
         load_zoho_names(tmp_path / "missing.json")
 
 
+# --- The check of Zoho's setup, before every write ----------------------------------------------
+
+
+def refused_setup(zoho, names=None):
+    """Connect to a Zoho whose setup changed. Returns the message."""
+    client = make_client(zoho, names=names)
+    with pytest.raises(CrmSetupError) as caught:
+        client.connect()
+    with pytest.raises(CrmError, match="not connected"):  # and nothing can be sent afterwards
+        client.save_account(Account("Bayside Packaging"))
+    assert zoho.record_calls() == []
+    for secret in SECRETS:
+        assert secret not in str(caught.value)
+    return str(caught.value)
+
+
+def drop_field(zoho, module, name):
+    section = zoho.layouts[module][0]["sections"][0]
+    section["fields"] = [f for f in section["fields"] if f["api_name"] != name]
+
+
+def add_field(zoho, module, new):
+    zoho.layouts[module][0]["sections"][0]["fields"].append(new)
+
+
+def test_a_setup_that_matches_is_accepted_and_only_read(zoho):
+    make_client(zoho).connect()
+    asked = [(r.method, r.url.path.removeprefix(SETTINGS), dict(r.url.params)) for r in zoho.requests[2:]]
+    assert asked == [("GET", "layouts", {"module": m}) for m in ("Accounts", "Contacts", "Deals", "Tasks")] + [
+        ("GET", "pipeline", {"layout_id": "73"})]
+
+
+def test_a_renamed_stage_stops_the_write(zoho):
+    zoho.pipelines["73"][0] = pipeline("Sales", "Brand New Deal", "Won")
+    assert refused_setup(zoho) == "Zoho no longer has the stage 'New Deal' in the pipeline 'Sales'"
+
+
+def test_a_stage_that_is_only_in_another_pipeline_stops_the_write(zoho):
+    zoho.pipelines["73"] = [pipeline("Sales", "Won"), pipeline("Rentals", "New Deal")]
+    assert "no longer has the stage 'New Deal' in the pipeline 'Sales'" in refused_setup(zoho)
+
+
+@pytest.mark.parametrize("pipelines", [[pipeline("Sales 2027", "New Deal")], []])
+def test_a_missing_pipeline_stops_the_write(zoho, pipelines):
+    zoho.pipelines["73"] = pipelines
+    assert refused_setup(zoho) == "Zoho no longer has the pipeline 'Sales'"
+
+
+def test_the_stored_name_counts_not_the_label_on_screen(zoho):
+    zoho.pipelines["73"] = [{"display_value": "Sales", "actual_value": "Sales Old",
+                             "maps": [{"display_value": "New Deal", "actual_value": "New Deal"}]}]
+    assert "pipeline 'Sales'" in refused_setup(zoho)
+    zoho.pipelines["73"] = [{"display_value": "x", "actual_value": "Sales",
+                             "maps": [{"display_value": "New Deal", "actual_value": "Old Deal"}]}]
+    assert "stage 'New Deal'" in refused_setup(zoho)
+
+
+@pytest.mark.parametrize("module, name", [(module, name) for module, fields in
+                                          json.loads(NAMES_PATH.read_text())["fields"].items()
+                                          for name in fields.values()])
+def test_any_missing_field_stops_the_write(zoho, module, name):
+    drop_field(zoho, module, name)
+    assert refused_setup(zoho) == f"Zoho no longer has the field {name} on {module}"
+
+
+def test_a_field_moved_to_the_unused_section_counts_as_missing(zoho):
+    drop_field(zoho, "Contacts", "Phone")
+    zoho.layouts["Contacts"][0]["sections"].append({"type": "unused", "fields": [field("Phone")]})
+    assert "Phone on Contacts" in refused_setup(zoho)
+
+
+@pytest.mark.parametrize("new", [field("Lead_Source", True),
+                                 field("Lead_Source", False) | {"system_mandatory": True}])
+def test_a_new_required_field_stops_the_write(zoho, new):
+    add_field(zoho, "Deals", new)
+    assert refused_setup(zoho) == "Zoho now requires Lead_Source on Deals, which the app does not always fill in"
+
+
+@pytest.mark.parametrize("module, name", [("Contacts", "Email"), ("Contacts", "Phone"),
+                                          ("Contacts", "First_Name"), ("Tasks", "Due_Date"),
+                                          ("Tasks", "What_Id")])
+def test_a_field_some_notes_leave_blank_may_not_be_required(zoho, module, name):
+    # Otherwise Zoho would refuse that record after the first ones were saved.
+    drop_field(zoho, module, name)
+    add_field(zoho, module, field(name, True))
+    assert f"requires {name} on {module}" in refused_setup(zoho)
+
+
+@pytest.mark.parametrize("module, name", [("Contacts", "Account_Name"), ("Deals", "Account_Name"),
+                                          ("Deals", "Contact_Name"), ("Tasks", "Who_Id")])
+def test_a_field_the_app_always_fills_in_may_be_required(zoho, module, name):
+    drop_field(zoho, module, name)
+    add_field(zoho, module, field(name, True))
+    make_client(zoho).connect()
+
+
+def test_a_required_field_that_only_zoho_can_fill_in_is_no_problem(zoho):
+    add_field(zoho, "Deals", field("Deal_Number", True, operation_type={"api_create": False}))
+    make_client(zoho).connect()
+    add_field(zoho, "Deals", field("Reason", True, operation_type={"api_create": True}))
+    assert "requires Reason on Deals" in refused_setup(zoho)
+
+
+def test_every_active_layout_is_checked_and_named(zoho):
+    # Zoho's documentation does not say which layout a record from the app gets.
+    zoho.layouts["Deals"].append(layout("99", field("Deal_Name"), field("Pipeline"), field("Stage"),
+                                        field("Account_Name"), name="Leasing"))
+    zoho.pipelines["99"] = [pipeline("Sales", "Start")]
+    message = refused_setup(zoho)
+    assert "the field Contact_Name on Deals (layout 'Leasing')" in message
+    assert "the stage 'New Deal' in the pipeline 'Sales' (layout 'Leasing')" in message
+    assert "Standard" not in message
+
+    zoho.layouts["Deals"][1]["status"] = "inactive"
+    make_client(zoho).connect()
+
+
+def test_every_problem_is_listed_at_once(zoho):
+    drop_field(zoho, "Tasks", "Who_Id")
+    drop_field(zoho, "Contacts", "Email")
+    zoho.pipelines["73"] = [pipeline("Sales", "Won")]
+    assert refused_setup(zoho).count("; ") == 2
+
+
+@pytest.mark.parametrize("status, code", [(401, "OAUTH_SCOPE_MISMATCH"), (403, "NO_PERMISSION")])
+def test_a_token_that_may_not_read_the_setup_says_what_to_do(zoho, status, code):
+    zoho.refuse_settings = (status, code)
+    message = refused_setup(zoho)
+    assert "scripts/zoho_connect.py" in message and code in message
+
+
+def test_the_setup_script_asks_for_what_the_check_needs():
+    path = NAMES_PATH.parents[2] / "scripts" / "zoho_connect.py"
+    spec = importlib.util.spec_from_file_location("zoho_connect", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    scopes = script.SCOPES.split(",")
+    assert {"ZohoCRM.settings.layouts.READ", "ZohoCRM.settings.pipeline.READ"} <= set(scopes)
+    # Outside the four kinds of record it writes, the app may only read.
+    assert all(s.endswith(".READ") for s in scopes if not s.startswith("ZohoCRM.modules."))
+    assert not any("DELETE" in s or s.endswith(".ALL") for s in scopes)
+
+
+@pytest.mark.parametrize("answer", [
+    httpx2.Response(500, text="<html>oops</html>"), httpx2.Response(200, json=[]),
+    httpx2.Response(200, json={"layouts": []}), httpx2.Response(200, json={"layouts": [{"id": "1"}]}),
+    httpx2.Response(200, json={"layouts": "x"}), httpx2.Response(204),
+])
+def test_a_setup_that_cannot_be_read_stops_the_write(zoho, answer):
+    def odd(request):
+        return answer if SETTINGS in str(request.url) else zoho(request)
+    client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
+                     allowed_org_id=ORG_ID, http=httpx2.Client(transport=httpx2.MockTransport(odd)))
+    with pytest.raises(CrmSetupError, match="could not read"):
+        client.connect()
+    with pytest.raises(CrmError, match="not connected"):
+        client.save_account(Account("x"))
+
+
+def test_an_error_from_zoho_during_the_check_is_never_taken_as_an_answer(zoho):
+    def failing(request):  # an error status, though the body looks right
+        answer = zoho(request)
+        return httpx2.Response(500, json=answer.json()) if SETTINGS in str(request.url) else answer
+    client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
+                     allowed_org_id=ORG_ID, http=httpx2.Client(transport=httpx2.MockTransport(failing)))
+    with pytest.raises(CrmSetupError, match="HTTP 500"):
+        client.connect()
+
+
+def test_an_unreachable_zoho_during_the_check_is_an_error_without_secrets(zoho):
+    def drops(request):
+        if SETTINGS in str(request.url):
+            raise httpx2.ConnectError("refused for access-token-1", request=request)
+        return zoho(request)
+    client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
+                     allowed_org_id=ORG_ID, http=httpx2.Client(transport=httpx2.MockTransport(drops)))
+    with pytest.raises(CrmError) as caught:
+        client.connect()
+    assert "access-token-1" not in str(caught.value) and caught.value.__suppress_context__
+
+
 # --- When Zoho says no -------------------------------------------------------------------------
 
 
@@ -446,7 +673,7 @@ def test_a_refused_record_is_an_error_with_zohos_code(crm, zoho):
 
 def test_an_unreadable_answer_is_an_error(zoho):
     def broken(request):
-        if "oauth" in str(request.url) or str(request.url).endswith("/org"):
+        if "oauth" in str(request.url) or str(request.url).endswith("/org") or SETTINGS in str(request.url):
             return zoho(request)
         return httpx2.Response(500, text="<html>oops</html>")
     client = ZohoCrm(client_id="c", client_secret="client-secret-XYZ", refresh_token="refresh-token-ABC",
@@ -578,7 +805,7 @@ def test_a_refusal_that_names_an_existing_record_is_still_a_refusal(zoho):
     # Zoho's DUPLICATE_DATA error carries the id of the record it clashed
     # with. That id must not be taken as the id of a record we saved.
     def duplicate(request):
-        if "oauth" in str(request.url) or str(request.url).endswith("/org"):
+        if "oauth" in str(request.url) or str(request.url).endswith("/org") or SETTINGS in str(request.url):
             return zoho(request)
         return httpx2.Response(400, json={"data": [{"code": "DUPLICATE_DATA", "status": "error",
                                                     "message": "duplicate data",

@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1413 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1460 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -89,18 +89,21 @@ and make a paid call.
 
 ### Start here next
 
-**Next: CRM fit 2 (the check before every write).** The company reorganized its
+**Next: CRM fit 3 (find before create, owner, addresses).** The company reorganized its
 CRM in December 2026, so the app is being fitted to it before Task 15b. Read
 `private/CRM_CHANGES_2026-12-31.md` first: it has the conflicts, the design and
 the open questions for the owner. Order, one task each, each with its own plan:
 
 1. Done 2026-12-31: pipeline, stage and `zoho_names.json` (see "As built, CRM
    fit 1" after 10b in section 7).
-2. Before a write, read Zoho's pipelines and required fields (read-only) and
-   stop with a plain message if they no longer match `zoho_names.json`. Needs
-   new read permissions, so `scripts/zoho_connect.py` must be run again.
+2. Done 2026-12-31: the check of Zoho's setup before every write (see "As
+   built, CRM fit 2").
 3. Look for an existing account and contact before creating one; the person
-   picks. Never overwrite a filled field. Copy the contact's lead source.
+   picks. Never overwrite a filled field. Copy the contact's lead source. Set
+   the deal's owner to the salesperson who wrote the note. Ask that person for
+   the billing and shipping addresses, only the parts the CRM does not have.
+   This is too much for one task: split it when planning. It needs more read
+   permissions (search, users), so the setup script changes again.
 4. Discounts per line, before tax: `docs/PRICING_SPEC.md`, engine and page here,
    the checker in a **fresh session**.
 5. Products and quantities (never prices) on the deal, if the owner agrees.
@@ -713,6 +716,25 @@ Add `fastapi`, `uvicorn` and `httpx` (needed by the test client) in this task.
   anything real. Failed tries left unused refresh tokens in his Zoho account.
 - Next for real company use: a Zoho sandbox in the company org (owner's
   decision), a real login, consent for sending notes to the model.
+
+**As built, CRM fit 2 (the check before every write), 2026-12-31.**
+- `ZohoCrm.connect()` calls `_check_setup()` after the org check. The writer's
+  client is opened anew for each write, so the check runs before every write
+  and at startup in live mode. Five read-only calls: `settings/layouts` for the
+  four modules, and `settings/pipeline` for each active Deals layout.
+- `_setup_problems()` is the comparison, with no network in it. All problems are
+  listed at once. Stored names (`actual_value`) count, not on-screen labels.
+- `SOMETIMES_BLANK` names the fields a note can leave empty. If Zoho requires one,
+  every write stops, even for a note that has it, because a refusal halfway
+  would leave half a note in the CRM.
+- `CrmSetupError` (a `CrmError`) carries a message that is safe to show. The API
+  answers 409 with it; other CRM errors keep the fixed 502 text. A stop like this
+  is not in the audit log: it happens before the policy check, like `NotReady`.
+- Unknown until a live try: the exact `status` text of a layout, and whether
+  Zoho marks fields as required that its API does not really demand. Either
+  would stop the app wrongly, with a message, and not write anything wrong.
+- **The developer's `.env` says `live`.** Until he runs
+  `scripts/zoho_connect.py` again, the app will not start in live mode.
 
 **As built, CRM fit 1 (pipeline, stage, names file), 2026-12-31.**
 - `src/fieldnote/zoho_names.json` holds `new_deal` (pipeline, stage) and

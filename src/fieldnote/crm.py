@@ -22,6 +22,9 @@ servers and never appear in an error message or a log.
 
 The names Zoho uses (the pipeline, the first stage, the fields) are not in this
 code. They are in zoho_names.json, so a renamed stage is a one-line edit there.
+Every time it connects, ZohoCrm also asks Zoho how it is set up now. If a name
+in that file is gone, or Zoho requires a field the app may leave blank, it stops
+before any record is sent. It only reads the setup and never changes it.
 
 The mock copies the real CRM where it matters for our code:
 - A contact's email is unique. Saving a contact whose email already exists
@@ -57,6 +60,12 @@ KNOWN_MODES = ("live", "mock")
 
 class CrmError(Exception):
     """The CRM refused or failed. Nothing was saved by the call that raised it."""
+
+
+class CrmSetupError(CrmError):
+    """Zoho is not set up the way the app expects. Raised before any record is
+    sent. Its message is safe to show: only names of fields, layouts, stages
+    and pipelines, never a token or an address."""
 
 
 # --- The records we send ---------------------------------------------------------------
@@ -324,6 +333,15 @@ FIELDS_WE_WRITE = {
     TASKS: {"subject", "due_date", "deal", "contact"},
 }
 
+# Of those, the ones a note can leave blank. Zoho must not require them, or it
+# would refuse a record after the first ones were already saved.
+SOMETIMES_BLANK = {
+    ACCOUNTS: set(),
+    CONTACTS: {"first_name", "email", "phone"},
+    DEALS: set(),
+    TASKS: {"due_date", "deal"},
+}
+
 # Zoho works these out itself. A field with one of these words in its name can
 # never be put in the names file, so the app can never write it.
 NEVER_WRITTEN = ("amount", "price", "total", "discount", "tax", "cost", "commission",
@@ -462,6 +480,43 @@ def developer_api_domain(api_domain: str) -> str:
     return "https://developer." + host.split(".", 1)[1]
 
 
+def _setup_problems(names: ZohoNames, layouts: dict[str, list[dict[str, Any]]],
+                    pipelines: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """Compare the names file with Zoho's setup, in plain words. Empty: it matches.
+
+    layouts: module -> its active layouts. pipelines: Deals layout id -> its
+    pipelines. Zoho does not say which layout a record from the app gets, so
+    every active one must fit. Stored names are compared, not on-screen labels.
+    """
+    problems = []
+    for module, ours in names.fields.items():
+        always_sent = {zoho for our, zoho in ours.items() if our not in SOMETIMES_BLANK[module]}
+        for layout in layouts[module]:
+            where = f" (layout {layout['name']!r})" if len(layouts[module]) > 1 else ""
+            fields = {f["api_name"]: f for section in layout["sections"]
+                      if section.get("type") != "unused" for f in section["fields"]}
+            for name in ours.values():
+                if name not in fields:
+                    problems.append(f"Zoho no longer has the field {name} on {module}{where}")
+            for name, field in fields.items():
+                required = field.get("required") or field.get("system_mandatory")
+                # Zoho fills in the owner, and any field the API may not set.
+                zoho_fills = name == "Owner" or (field.get("operation_type") or {}).get("api_create") is False
+                if required and not zoho_fills and name not in always_sent:
+                    problems.append(f"Zoho now requires {name} on {module}{where}, "
+                                    "which the app does not always fill in")
+            if module != DEALS:
+                continue
+            stages = {p["actual_value"]: {s["actual_value"] for s in p["maps"]}
+                      for p in pipelines[layout["id"]]}
+            if names.pipeline not in stages:
+                problems.append(f"Zoho no longer has the pipeline {names.pipeline!r}{where}")
+            elif names.stage not in stages[names.pipeline]:
+                problems.append(f"Zoho no longer has the stage {names.stage!r} "
+                                f"in the pipeline {names.pipeline!r}{where}")
+    return problems
+
+
 def _split_name(name: str) -> tuple[str, str]:
     """First and last name. Zoho requires a contact's last name, so "Priya
     Shah" becomes ("Priya", "Shah") and a single word is the last name."""
@@ -517,7 +572,8 @@ class ZohoCrm:
 
     def connect(self) -> dict[str, str]:
         """Get a token and check the org: refuse a production org, and any org
-        but the allowed one, before anything is written."""
+        but the allowed one, before anything is written. Then check that Zoho
+        is still set up the way zoho_names.json says."""
         self._refresh()
         org = describe_org(self._api, self._access_token, self._http)
         if org["type"] == FORBIDDEN_ORG_TYPE:
@@ -526,9 +582,50 @@ class ZohoCrm:
         if org["id"] != self._allowed_org_id:
             raise CrmError(f"this Zoho token belongs to org {org['id']}, "
                            "not the org named in ZOHO_ALLOWED_ORG_ID")
+        self._check_setup()
         self.org = org
         self._connected = True
         return org
+
+    def _check_setup(self) -> None:
+        try:
+            layouts = {}
+            for module in MODULES:
+                found = self._read_setting("layouts", {"module": module})["layouts"]
+                layouts[module] = [layout for layout in found if layout["status"] == "active"]
+                if not layouts[module]:
+                    raise KeyError(module)
+            pipelines = {}
+            for layout in layouts[DEALS]:
+                answer = self._read_setting("pipeline", {"layout_id": layout["id"]})
+                pipelines[layout["id"]] = answer["pipeline"] if answer else []
+            problems = _setup_problems(self._names, layouts, pipelines)
+        except (KeyError, TypeError, AttributeError):
+            raise CrmSetupError("could not read how Zoho is set up") from None
+        if problems:
+            raise CrmSetupError("; ".join(problems))
+
+    def _read_setting(self, what: str, query: dict[str, str]) -> Any:
+        """One read-only question about Zoho's setup. None: Zoho has nothing."""
+        try:
+            response = self._http.get(
+                f"{self._api}/crm/{API_VERSION}/settings/{what}", params=query,
+                headers={"Authorization": f"Zoho-oauthtoken {self._access_token}"})
+        except httpx2.HTTPError:
+            raise CrmError("could not reach Zoho to read its setup") from None
+        if response.status_code == 204:
+            return None
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if response.status_code in (401, 403):
+            code = body.get("code") if isinstance(body, dict) else None
+            raise CrmSetupError(f"the app may not read how Zoho is set up ({code or 'no code'}); "
+                                "run scripts/zoho_connect.py again to give it that permission")
+        if response.status_code != 200:
+            raise CrmSetupError(f"could not read how Zoho is set up (HTTP {response.status_code})")
+        return body
 
     def _call(self, method: str, path: str, body: dict[str, Any]) -> str:
         """Send one record and return its Zoho id. An expired token is

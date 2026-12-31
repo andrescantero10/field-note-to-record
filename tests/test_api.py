@@ -29,7 +29,7 @@ from fieldnote.api import (
 from fieldnote.audit import AuditLog
 from fieldnote.candidates import CandidateStore
 from fieldnote.catalog import Catalog
-from fieldnote.crm import MockCrm
+from fieldnote.crm import CrmSetupError, MockCrm
 from fieldnote.extraction import MAX_NOTE_CHARS
 from fieldnote.llm import FakeProvider, ModelError
 from fieldnote.policy import PolicyEngine, Rule, Tier
@@ -850,6 +850,30 @@ def test_a_crm_failure_answers_with_a_fixed_message_and_can_be_retried(db_path, 
 
     retried = client.post("/notes/1/write", headers=REP)
     assert retried.status_code == 200 and retried.json()["locked"] is True
+    assert [len(v) for v in crm_records(db_path).values()] == [1, 1, 1, 1]
+
+
+def test_a_changed_zoho_setup_is_explained_and_the_note_can_be_written_later(db_path, provider):
+    problem = "Zoho no longer has the stage 'New Deal' in the pipeline 'Sales'"
+    changed = [True]
+
+    def open_crm():
+        if changed:
+            raise CrmSetupError(problem)
+        return MockCrm(db_path)
+
+    client = make_client(db_path, provider, open_crm=open_crm)
+    client.post("/notes", json={"text": NOTE}, headers=REP)
+    review_everything(client)
+
+    stopped = client.post("/notes/1/write", headers=REP)
+
+    assert stopped.status_code == 409
+    assert stopped.json() == {"detail": f"{problem}. Nothing was saved this time."}
+    assert client.get("/notes/1", headers=REP).json()["note"]["locked"] is False
+
+    changed.clear()  # someone fixed the names file
+    assert client.post("/notes/1/write", headers=REP).json()["locked"] is True
     assert [len(v) for v in crm_records(db_path).values()] == [1, 1, 1, 1]
 
 

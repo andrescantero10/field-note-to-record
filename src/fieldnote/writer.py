@@ -22,8 +22,8 @@ Rules enforced here:
 
 What is not sent: prices, promises, and the deal's products. They stay in the app.
 
-CrmError is imported here from the CRM adapter, and callers that may not import
-the adapter themselves (the web API) take it from this module.
+CrmError and CrmSetupError are imported here from the CRM adapter, and callers
+that may not import the adapter themselves (the web API) take them from here.
 
 Known limit: the link is saved right after the CRM answers. If the app stopped
 between those two steps, a retry could create a duplicate.
@@ -42,7 +42,7 @@ from datetime import date, datetime, timezone
 
 from fieldnote.audit import AuditLog
 from fieldnote.candidates import Candidate, CandidateStore, Note
-from fieldnote.crm import Account, Contact, CrmClient, CrmError, Deal, Task
+from fieldnote.crm import Account, Contact, CrmClient, CrmError, CrmSetupError, Deal, Task
 from fieldnote.policy import ActionRefused, ActionRequest, PolicyEngine
 
 ACTION = "crm.upsert"
