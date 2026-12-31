@@ -198,6 +198,26 @@ def test_write_is_not_offered_while_the_customer_is_being_changed():
     assert SCRIPT.index("  drawCustomer();\n") < SCRIPT.index('byId("write-crm").hidden =')
 
 
+def test_write_is_not_offered_until_the_addresses_are_settled():
+    rule = SCRIPT[SCRIPT.index('byId("write-crm").hidden ='):]
+    rule = rule[:rule.index(";\n")]
+    assert "(hasDeal() && (view.address === null || !view.address.decided || changingAddress))" in rule
+    assert SCRIPT.index("  drawAddress();\n") < SCRIPT.index('byId("write-crm").hidden =')
+
+
+def test_the_page_never_saves_an_address_by_itself():
+    uses = [line.strip() for line in SCRIPT.splitlines() if "saveAddress(" in line]
+    assert uses[0].startswith("async function saveAddress(")
+    assert len(uses) == 3
+    assert all('addEventListener("click", () => saveAddress(' in line for line in uses[1:])
+    assert SCRIPT.count('"/address"') == 1
+
+
+def test_the_browser_does_not_fill_in_the_reps_own_address():
+    body = SCRIPT[SCRIPT.index("function setUpAddress("):]
+    assert 'input.autocomplete = "off"' in body[:body.index("\n}\n")]
+
+
 def test_the_new_customer_button_appears_only_after_a_search():
     body = SCRIPT[SCRIPT.index("function drawCustomer("):]
     body = body[:body.index("\n}\n")]

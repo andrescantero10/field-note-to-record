@@ -15,8 +15,10 @@ from hypothesis import strategies as st
 
 from fieldnote import crm, main
 from fieldnote.crm import (
+    ADDRESS_FIELDS,
     AccountMatch,
     DuplicateContact,
+    FilledAccount,
     FilledContact,
     Account,
     Contact,
@@ -54,9 +56,10 @@ def public_methods(cls):
     return {name for name, value in inspect.getmembers(cls, callable) if not name.startswith("_")}
 
 
-def test_the_client_has_exactly_five_writes_and_three_lookups():
+def test_the_client_has_exactly_six_writes_and_four_lookups():
     assert public_methods(CrmClient) == {"save_account", "save_contact", "fill_contact", "save_deal",
-                                         "create_task", "find_accounts", "find_contacts", "find_owner"}
+                                         "create_task", "find_accounts", "find_contacts", "find_owner",
+                                         "read_address", "fill_account"}
 
 
 def test_the_mock_adds_only_ways_to_look_at_what_it_holds():
@@ -84,7 +87,7 @@ def test_no_record_has_a_money_field(record_type):
 
 def test_record_fields_are_exactly_these():
     names = lambda cls: [f.name for f in dataclasses.fields(cls)]
-    assert names(Account) == ["name", "owner_id"]
+    assert names(Account) == ["name", "owner_id", "address"]
     assert names(Contact) == ["name", "email", "phone", "account_id", "owner_id"]
     assert names(Deal) == ["name", "account_id", "contact_id", "lead_source",
                            "owner_id"]
@@ -230,6 +233,41 @@ def test_a_new_record_belongs_to_its_owner_and_an_update_leaves_it_there(mock):
     account = mock.save_account(Account("Bayside Packaging", owner_id="mock-user-owner"))
     mock.save_account(Account("Bayside Packaging LLC", owner_id="mock-user-sales_rep"), existing_id=account)
     assert mock.get(account).fields == {"name": "Bayside Packaging LLC", "owner_id": "mock-user-owner"}
+
+
+def test_an_address_is_sent_when_an_account_is_created_and_not_on_an_update(mock):
+    address = {"shipping_street": "9 Dock Rd", "shipping_city": "Tampa"}
+    account = mock.save_account(Account("Bayside Packaging", address=address))
+    mock.save_account(Account("Bayside LLC", address={"shipping_city": "Miami"}), existing_id=account)
+    assert mock.get(account).fields == {"name": "Bayside LLC"} | address
+    assert mock.find_accounts("Bayside")[0].city == "Tampa"
+
+
+@pytest.mark.parametrize("address", [{"city": "Tampa"}, {"name": "x"}, {"billing_city": " "}, {"billing_city": 7}, "Tampa"])
+def test_an_address_with_anything_else_in_it_is_refused(mock, address):
+    account = mock.save_account(Account("Bayside Packaging"))
+    with pytest.raises(ValueError):
+        Account("Bayside Packaging", address=address)
+    with pytest.raises(ValueError):
+        mock.fill_account(account, address)
+    assert mock.get(account).fields == {"name": "Bayside Packaging"}
+
+
+def test_fill_account_adds_only_what_is_empty(mock):
+    account = mock.save_account(Account("Bayside", address={"billing_city": "Tampa", "billing_state": "FL"}))
+    done = mock.fill_account(account, {"billing_city": "Miami", "billing_state": "FL", "billing_code": "33602"})
+    assert done == FilledAccount(filled=("billing_code",), kept=("billing_city",))
+    assert mock.read_address(account) == dict.fromkeys(ADDRESS_FIELDS) | {
+        "billing_city": "Tampa", "billing_state": "FL", "billing_code": "33602"}
+
+
+def test_an_address_belongs_to_an_account(mock):
+    contact = mock.save_contact(Contact("Dana"))
+    for record_id in (contact, "mock-999", None):
+        with pytest.raises(CrmError):
+            mock.read_address(record_id)
+        with pytest.raises(CrmError):
+            mock.fill_account(record_id, {"billing_city": "Tampa"})
 
 
 def test_fill_contact_adds_only_what_is_empty(mock):

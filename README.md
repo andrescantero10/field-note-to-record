@@ -58,7 +58,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,658 tests, about 17 seconds
+pytest                      # 1,773 tests, about 17 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -242,6 +242,9 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
   saved, so a new number has to be changed in the CRM by hand.
 - A new deal copies the lead source of an existing contact. With a new contact
   the deal has none. The contact search is not yet tried on a real org.
+- A deal needs the customer's billing and shipping addresses. The app reads what
+  Zoho has and asks the salesperson only for the rest; he may say he does not
+  have it yet. It checks that nothing is missing, not that an address is real.
 - What the app creates belongs to the Zoho user of whoever wrote the note. What
   was already in Zoho keeps its owner. Someone with no active Zoho user gets a
   message and nothing is saved. Zoho's page on creating records does not say how
@@ -268,8 +271,8 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Next steps
 
-1. Fit the way a real sales CRM is set up: ask for the billing and shipping addresses, and take discounts off a line instead of the
-   whole quote.
+1. Fit the way a real sales CRM is set up: take discounts off a
+   line instead of the whole quote.
 2. The approval screen: ask, approve and decline on the phone page. The rules
    behind it are built.
 3. Audit log export.

@@ -5,7 +5,17 @@
   },
   "fields": {
     "Accounts": {
-      "name": "Account_Name"
+      "name": "Account_Name",
+      "billing_street": "Billing_Street",
+      "billing_city": "Billing_City",
+      "billing_state": "Billing_State",
+      "billing_code": "Billing_Code",
+      "billing_country": "Billing_Country",
+      "shipping_street": "Shipping_Street",
+      "shipping_city": "Shipping_City",
+      "shipping_state": "Shipping_State",
+      "shipping_code": "Shipping_Code",
+      "shipping_country": "Shipping_Country"
     },
     "Contacts": {
       "first_name": "First_Name",
@@ -30,10 +40,6 @@
     }
   },
   "read_only": {
-    "Accounts": {
-      "shipping_city": "Shipping_City",
-      "billing_city": "Billing_City"
-    },
     "Contacts": {
       "lead_source": "Lead_Source"
     }

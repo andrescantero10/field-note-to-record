@@ -124,3 +124,6 @@ mark { background: #ffe27a; }
 
 /* The note and the CRM disagree about a contact's email or phone. */
 .warnline { margin: 0.3rem 0; padding: 0.4rem 0.6rem; border-radius: 6px; background: #fde6c8; overflow-wrap: anywhere; }
+
+#address-boxes .label { margin-top: 0.8rem; }
+.address-row { display: block; margin-top: 0.4rem; font-size: 0.9rem; }

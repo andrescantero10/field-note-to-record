@@ -31,7 +31,7 @@ from fieldnote.api import (
 from fieldnote.audit import AuditLog
 from fieldnote.candidates import CandidateStore
 from fieldnote.catalog import Catalog
-from fieldnote.crm import Account, Contact, CrmSetupError, MockCrm
+from fieldnote.crm import Account, Contact, CrmError, CrmSetupError, MockCrm
 from fieldnote.extraction import MAX_NOTE_CHARS
 from fieldnote.llm import FakeProvider, ModelError
 from fieldnote.policy import PolicyEngine, Rule, Tier
@@ -142,6 +142,8 @@ ROUTES = [
     ("POST", "/notes/{note_id}/account", "/notes/1/account", {"crm_id": None}),
     ("POST", "/notes/{note_id}/contacts/search", "/notes/1/contacts/search", {"text": "Dana"}),
     ("POST", "/notes/{note_id}/contact", "/notes/1/contact", {"crm_id": None}),
+    ("POST", "/notes/{note_id}/address/look", "/notes/1/address/look", None),
+    ("POST", "/notes/{note_id}/address", "/notes/1/address", {"parts": {}, "skip": True}),
     ("POST", "/notes/{note_id}/write", "/notes/1/write", None),
     ("POST", "/notes/{note_id}/quote", "/notes/1/quote", {"discount": "0"}),
     ("GET", "/notes/{note_id}/quotes", "/notes/1/quotes", None),
@@ -777,6 +779,12 @@ def choose_new_customer(client, headers=REP):
     client.post("/notes/1/accounts/search", json={"text": "Bayside"}, headers=headers)
     assert client.post("/notes/1/account", json={"crm_id": None}, headers=headers).status_code == 200
     choose_new_contact(client, headers)
+    skip_address(client, headers)
+
+
+def skip_address(client, headers=REP):
+    answer = client.post("/notes/1/address", json={"parts": {}, "skip": True}, headers=headers)
+    assert answer.status_code == 200
 
 
 def choose_new_contact(client, headers=REP):
@@ -891,6 +899,8 @@ def test_find_and_pick_a_customer_through_the_api(client, saved, db_path):
     assert client.get("/notes/1", headers=REP).json()["account_choice"] == expected
 
     choose_new_contact(client)
+    client.post("/notes/1/address/look", headers=REP)
+    skip_address(client)
     written = client.post("/notes/1/write", headers=REP).json()
     assert written["records"][0] == {"kind": "account", "crm_id": bayside, "result": "existing customer"}
     assert len(crm_records(db_path)["Accounts"]) == 1
@@ -932,8 +942,76 @@ def test_find_and_pick_a_contact_through_the_api(client, saved, db_path):
     picked = client.post("/notes/1/contact", json={"crm_id": dana}, headers=REP)
     assert picked.status_code == 200 and picked.json() == shown | {"created": False}
     assert client.get("/notes/1", headers=REP).json()["contact_choice"] == shown | {"created": False}
+    skip_address(client)
     written = client.post("/notes/1/write", headers=REP).json()
     assert written["records"][1] == {"kind": "contact", "crm_id": dana, "result": "existing contact"}
+
+
+ADDRESS = {f"{kind}_{part}": f"{kind} {part}" for kind in ("billing", "shipping")
+           for part in ("street", "city", "state", "code", "country")}
+
+
+def test_the_address_through_the_api(client, saved, db_path):
+    had = {k: v for k, v in ADDRESS.items() if k.startswith("billing")}
+    typed = {k: v for k, v in ADDRESS.items() if k.startswith("shipping")}
+    with MockCrm(db_path) as crm:
+        bayside = crm.save_account(Account("Bayside Packaging", address=had))
+    review_everything(client, choose=False)
+    assert client.get("/notes/1", headers=REP).json()["address"] is None  # no customer yet
+    client.post("/notes/1/accounts/search", json={"text": "Bayside"}, headers=REP)
+    client.post("/notes/1/account", json={"crm_id": bayside}, headers=REP)
+    choose_new_contact(client)
+    assert client.get("/notes/1", headers=REP).json()["address"]["missing"] is None
+
+    looked = client.post("/notes/1/address/look", headers=REP)
+    shown = {"known": had, "missing": list(typed), "answer": None, "skipped": False, "decided": False}
+    assert (looked.status_code, looked.json()) == (200, shown)
+    stopped = client.post("/notes/1/write", headers=REP)
+    assert stopped.status_code == 400 and "addresses are not settled" in stopped.json()["detail"]
+
+    answer = client.post("/notes/1/address", json={"parts": typed, "skip": False}, headers=REP)
+    shown |= {"answer": typed, "decided": True}
+    assert (answer.status_code, answer.json()) == (200, shown)
+    assert client.get("/notes/1", headers=REP).json()["address"] == shown
+    written = client.post("/notes/1/write", headers=REP).json()
+    assert written["records"][0]["result"] == "existing customer, filled in the shipping address"
+    assert crm_records(db_path)["Accounts"] == [{"name": "Bayside Packaging"} | ADDRESS]
+
+
+@pytest.mark.parametrize("body", [
+    None, {}, {"parts": {}}, {"skip": True}, {"parts": {}, "skip": "yes"}, {"parts": [], "skip": True},
+    {"parts": {"billing_city": 5}, "skip": True}, {"parts": {"billing_city": None}, "skip": True},
+    {"parts": {"name": "x"}, "skip": True}, {"parts": {}, "skip": True, "owner_id": "x"},
+    {"parts": {"billing_city": "x" * 501}, "skip": True}, {"parts": {}, "skip": False},
+])
+def test_an_unclear_address_is_refused(client, saved, body):
+    review_everything(client, choose=False)
+    pick_new_account(client)
+    assert client.post("/notes/1/address", json=body, headers=REP).status_code in (400, 422)
+    assert client.get("/notes/1", headers=REP).json()["address"]["answer"] is None
+
+
+def test_an_address_look_that_fails_says_so(db_path, provider):
+    opened = []
+
+    def broken():
+        opened.append(1)
+        raise CrmError("https://secret.example/token")
+    good = make_client(db_path, provider)
+    good.post("/notes", json={"text": NOTE}, headers=REP)
+    with MockCrm(db_path) as crm:
+        bayside = crm.save_account(Account("Bayside Packaging"))
+    review_everything(good, choose=False)
+    good.post("/notes/1/accounts/search", json={"text": "Bayside"}, headers=REP)
+    good.post("/notes/1/account", json={"crm_id": bayside}, headers=REP)
+
+    client = make_client(db_path, provider, open_crm=broken)
+    assert client.post("/notes/1/address/look", headers=OWNER).status_code == 403
+    assert opened == []  # refused before the CRM is opened
+    failed = client.post("/notes/1/address/look", headers=REP)
+    assert (failed.status_code, failed.json()) == (502, {"detail": CRM_SEARCH_FAILED})
+    off = make_client(db_path, provider, open_crm=None)
+    assert off.post("/notes/1/address/look", headers=REP).status_code == 503
 
 
 @pytest.mark.parametrize("body", [{}, {"crm_id": 5}, {"crm_id": None, "name": "x"}, {"crm_id": ""}, None])

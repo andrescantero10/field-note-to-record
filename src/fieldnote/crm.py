@@ -1,9 +1,10 @@
 """CRM adapter: the only module that will talk to Zoho CRM.
 
-It offers five actions that write, and three that only look:
+It offers six actions that write, and four that only look:
 
-    save_account    save_contact    fill_contact    save_deal    create_task
-    find_accounts   find_contacts   find_owner
+    save_account    fill_account    save_contact    fill_contact
+    save_deal       create_task
+    find_accounts   find_contacts   find_owner      read_address
 
 There is deliberately no action for quotes or invoices, none that sends
 anything to a customer, and none that deletes a record.
@@ -30,6 +31,10 @@ before any record is sent. It only reads the setup and never changes it.
 A new record belongs to the CRM user in its owner_id. The caller gets that id
 from find_owner, for the person using the app. An update never sends an owner:
 someone may have given the record to another person since.
+
+The same goes for an account's addresses: they are sent when the account is
+created. After that only fill_account touches them, and it only adds a part that
+is empty.
 
 The mock copies the real CRM where it matters for our code:
 - A contact's email is unique. Creating a contact whose email someone already
@@ -97,14 +102,32 @@ def _optional_text(name: str, value: object) -> None:
         _text(name, value)
 
 
+# The parts of an account's two addresses, by our own names. An address is a
+# dictionary with some of these as its keys.
+ADDRESS_FIELDS = tuple(f"{kind}_{part}" for kind in ("billing", "shipping")
+                       for part in ("street", "city", "state", "code", "country"))
+
+
+def _check_address(address: object) -> None:
+    if not isinstance(address, Mapping):
+        raise ValueError("an address must be a dictionary")
+    for name, value in address.items():
+        if name not in ADDRESS_FIELDS:
+            raise ValueError(f"{name!r} is not part of an address")
+        _text(name, value)
+
+
 @dataclass(frozen=True)
 class Account:
     name: str
     owner_id: str | None = None  # here and below: used only when the record is created
+    address: Mapping[str, str] | None = None  # the same
 
     def __post_init__(self) -> None:
         _text("name", self.name)
         _optional_text("owner_id", self.owner_id)
+        if self.address is not None:
+            _check_address(self.address)
 
 
 @dataclass(frozen=True)
@@ -219,6 +242,22 @@ class FilledContact:
     lead_source: str | None
 
 
+@dataclass(frozen=True)
+class FilledAccount:
+    """What fill_account did, as names from ADDRESS_FIELDS."""
+
+    filled: tuple[str, ...]
+    kept: tuple[str, ...]  # the CRM already had something else there, and still does
+
+
+def _compare_address(typed: Mapping[str, str], in_crm: Mapping[str, str | None]) -> FilledAccount:
+    """Which typed parts are missing in the CRM, and which are different there."""
+    return FilledAccount(
+        tuple(n for n in ADDRESS_FIELDS if n in typed and _is_empty(in_crm[n])),
+        tuple(n for n in ADDRESS_FIELDS if n in typed and not _is_empty(in_crm[n])
+              and in_crm[n].strip().lower() != typed[n].strip().lower()))
+
+
 def _same_email(a: str | None, b: str | None) -> bool:
     return a is not None and b is not None and a.strip().lower() == b.strip().lower()
 
@@ -253,6 +292,11 @@ class CrmClient(Protocol):
 
     def save_account(self, account: Account, existing_id: str | None = None) -> str: ...
 
+    def fill_account(self, account_id: str, address: Mapping[str, str]) -> FilledAccount:
+        """Add the parts of the address the account does not have. What is
+        already there, and everything else about the account, stays."""
+        ...
+
     def save_contact(self, contact: Contact, existing_id: str | None = None) -> str:
         """existing_id: only for a contact this app created itself."""
         ...
@@ -273,6 +317,10 @@ class CrmClient(Protocol):
     def find_contacts(self, text: str, email: str | None,
                       account_id: str | None) -> tuple[ContactMatch, ...]:
         """People with that email or a similar name, closest first. Changes nothing."""
+        ...
+
+    def read_address(self, account_id: str) -> dict[str, str | None]:
+        """Every part of the account's two addresses; None where it is empty."""
         ...
 
     def find_owner(self, app_user: str) -> str:
@@ -384,13 +432,16 @@ class MockCrm:
         fields = asdict(record)
         if isinstance(fields.get("due_date"), date):
             fields["due_date"] = fields["due_date"].isoformat()
+        once = dict(fields.pop("address", None) or {})  # sent only with a new record
         owner_id = fields.pop("owner_id")
+        if owner_id is not None:
+            once["owner_id"] = owner_id
         if existing_id is not None:
             self._require(existing_id, module)
-            # Like Zoho, which is not sent the owner again: whoever has it keeps it.
-            owner_id = self.get(existing_id).fields.get("owner_id")
-        if owner_id is not None:
-            fields["owner_id"] = owner_id
+            # Like Zoho, which is not sent these again: it keeps what it has.
+            before = self.get(existing_id).fields
+            once = {name: before[name] for name in (*ADDRESS_FIELDS, "owner_id") if name in before}
+        fields |= once
         if existing_id is not None:
             self._conn.execute(
                 "UPDATE mock_crm_records SET fields = ?, email_key = ? WHERE number = ?",
@@ -408,8 +459,9 @@ class MockCrm:
     def find_accounts(self, text: str) -> tuple[AccountMatch, ...]:
         words = _search_words(text)
         self._remember("find_accounts")
-        # The mock keeps no city.
-        return _closest(words, [AccountMatch(r.id, r.fields["name"], None) for r in self.records(ACCOUNTS)])
+        return _closest(words, [
+            AccountMatch(r.id, r.fields["name"], r.fields.get("shipping_city") or r.fields.get("billing_city"))
+            for r in self.records(ACCOUNTS)])
 
     def find_contacts(self, text: str, email: str | None,
                       account_id: str | None) -> tuple[ContactMatch, ...]:
@@ -421,6 +473,26 @@ class MockCrm:
                   for r in self.records(CONTACTS)]
         found = [p for p in people if _same_email(p.email, email) or any(w in p.name.lower() for w in words)]
         return _closest_people(words, email, account_id, found)
+
+    def _address(self, account_id: str) -> dict[str, str | None]:
+        if account_id is None:
+            raise CrmError("no account was named")
+        self._require(account_id, ACCOUNTS)
+        fields = self.get(account_id).fields
+        return {name: fields.get(name) for name in ADDRESS_FIELDS}
+
+    def read_address(self, account_id: str) -> dict[str, str | None]:
+        self._remember("read_address")
+        return self._address(account_id)
+
+    def fill_account(self, account_id: str, address: Mapping[str, str]) -> FilledAccount:
+        _check_address(address)
+        self._remember("fill_account")
+        done = _compare_address(address, self._address(account_id))
+        fields = self.get(account_id).fields | {name: address[name] for name in done.filled}
+        self._conn.execute("UPDATE mock_crm_records SET fields = ? WHERE number = ?",
+                           (json.dumps(fields), _number(account_id)))
+        return done
 
     def fill_contact(self, contact_id: str, email: str | None, phone: str | None) -> FilledContact:
         self._remember("fill_contact")
@@ -507,19 +579,19 @@ NAMES_PATH = Path(__file__).with_name("zoho_names.json")
 
 # What the names file must hold: the fields the app fills in, and no others.
 FIELDS_WE_WRITE = {
-    ACCOUNTS: {"name"},
+    ACCOUNTS: {"name", *ADDRESS_FIELDS},
     CONTACTS: {"first_name", "last_name", "email", "phone", "account"},
     DEALS: {"name", "pipeline", "stage", "account", "contact", "lead_source"},
     TASKS: {"subject", "due_date", "deal", "contact"},
 }
 
 # Fields the app looks at but never writes.
-FIELDS_WE_READ = {ACCOUNTS: {"shipping_city", "billing_city"}, CONTACTS: {"lead_source"}}
+FIELDS_WE_READ = {CONTACTS: {"lead_source"}}
 
 # Of those we write, the ones a note can leave blank. Zoho must not require them, or it
 # would refuse a record after the first ones were already saved.
 SOMETIMES_BLANK = {
-    ACCOUNTS: set(),
+    ACCOUNTS: set(ADDRESS_FIELDS),
     CONTACTS: {"first_name", "email", "phone"},
     DEALS: {"lead_source"},
     TASKS: {"due_date", "deal"},
@@ -870,9 +942,9 @@ class ZohoCrm:
         words = _search_words(text)
         if not self._connected:
             raise CrmError("not connected to Zoho; connect() must succeed first")
-        name = self._names.fields[ACCOUNTS]["name"]
-        cities = self._names.read_only[ACCOUNTS]
-        fields = [name, cities["shipping_city"], cities["billing_city"]]
+        zoho = self._names.fields[ACCOUNTS]
+        name = zoho["name"]
+        fields = [name, zoho["shipping_city"], zoho["billing_city"]]
         found = []
         for word in words:
             # In Zoho's search, "equals" on a text field means "contains".
@@ -920,6 +992,38 @@ class ZohoCrm:
             except (KeyError, TypeError, AttributeError, ValueError):
                 raise CrmError("Zoho's answer to the search was unreadable") from None
         return _closest_people(words, email, account_id, found)
+
+    def read_address(self, account_id: str) -> dict[str, str | None]:
+        if not self._connected:
+            raise CrmError("not connected to Zoho; connect() must succeed first")
+        if not isinstance(account_id, str) or not account_id.isdigit():
+            raise CrmError(f"{account_id!r} is not a Zoho record id")
+        answer = self._read(f"{ACCOUNTS}/{account_id}", {}, "read the customer in Zoho")
+        zoho = self._names.fields[ACCOUNTS]
+        try:
+            (record,) = answer["data"]
+            if record["id"] != account_id:
+                raise ValueError
+            # A part missing from the answer is an error, never "empty": Zoho
+            # may be hiding it from this user.
+            return {name: None if _is_empty(record[zoho[name]]) else record[zoho[name]]
+                    for name in ADDRESS_FIELDS}
+        except (KeyError, TypeError, AttributeError, ValueError):
+            raise CrmError("Zoho's answer about the customer was unreadable") from None
+
+    def fill_account(self, account_id: str, address: Mapping[str, str]) -> FilledAccount:
+        """Reads the account again first, in case someone filled it in meanwhile."""
+        _check_address(address)
+        try:
+            in_zoho = self.read_address(account_id)
+        except CrmSetupError as error:
+            # Not a setup error here: the account may have been saved a moment ago.
+            raise CrmError(str(error)) from None
+        done = _compare_address(address, in_zoho)
+        if done.filled:
+            zoho = self._names.fields[ACCOUNTS]
+            self._save(ACCOUNTS, {zoho[name]: address[name] for name in done.filled}, account_id)
+        return done
 
     def fill_contact(self, contact_id: str, email: str | None, phone: str | None) -> FilledContact:
         """Reads the contact again first, in case someone filled it in meanwhile."""
@@ -1003,7 +1107,10 @@ class ZohoCrm:
     def save_account(self, account: Account, existing_id: str | None = None) -> str:
         self._check(account, Account, "save_account")
         zoho = self._names.fields[ACCOUNTS]
-        return self._save(ACCOUNTS, {zoho["name"]: account.name}, existing_id, account.owner_id)
+        fields = {zoho["name"]: account.name}
+        if existing_id is None:
+            fields |= {zoho[name]: value for name, value in (account.address or {}).items()}
+        return self._save(ACCOUNTS, fields, existing_id, account.owner_id)
 
     def save_contact(self, contact: Contact, existing_id: str | None = None) -> str:
         self._check(contact, Contact, "save_contact")

@@ -20,6 +20,9 @@ const LABELS = {
 const KINDS = {customer_stated: "customer said", observed: "you noted", commitment: "you promised"};
 const STATES = {pending: "to review", confirmed: "confirmed", rejected: "rejected", not_stated: "not stated"};
 
+const ADDRESS_KINDS = {billing: "Billing address", shipping: "Shipping address"};
+const ADDRESS_PARTS = {street: "Street", city: "City", state: "State", code: "Zip", country: "Country"};
+
 let view = null;        // {note, candidates}: what the server last sent
 let products = [];      // [{id, name}] for the "pick a product" list
 let selectedId = null;  // the suggestion whose words are highlighted in the note
@@ -31,6 +34,9 @@ let changing = false;   // the customer is picked, but he wants to pick again
 let people = null;      // the same three for the contact
 let peopleFor = "";
 let changingContact = false;
+let addressBoxes = {};  // "billing_city" -> {row, input}; made once, so typed text survives a redraw
+let addressFor = "";    // the note and customer those boxes are about
+let changingAddress = false;
 
 function byId(id) {
   return document.getElementById(id);
@@ -203,6 +209,36 @@ async function pickContact(crmId) {
   await openNote(view.note.id);
 }
 
+// Read which addresses the customer already has. This only reads.
+async function lookAtAddress() {
+  const noteId = view.note.id;
+  const answer = await call("POST", "/notes/" + noteId + "/address/look");
+  if (view === null || view.note.id !== noteId) return;  // he opened another note meanwhile
+  if (!answer.ok) {
+    say(answer.data.detail);
+    return;
+  }
+  await openNote(noteId);
+}
+
+// Save what he typed. skip: he does not have the rest yet. Called only when he
+// taps one of the two buttons.
+async function saveAddress(skip) {
+  const parts = {};
+  for (const name of view.address.missing) {
+    const text = addressBoxes[name].input.value.trim();
+    if (text) parts[name] = text;
+  }
+  const answer = await call("POST", "/notes/" + view.note.id + "/address", {parts, skip});
+  if (!answer.ok) {
+    say(answer.data.detail);
+    return;
+  }
+  say("");
+  changingAddress = false;
+  await openNote(view.note.id);
+}
+
 // The quotes of a written note. Every figure in them comes from the server's
 // pricing engine; the page only shows the text it receives.
 async function loadQuotes() {
@@ -316,12 +352,14 @@ function draw() {
     view.note.locked || !view.candidates.some((c) => c.state === "pending");
   drawCustomer();
   drawContact();
-  // Offered once nothing is left to review and the customer and the contact are
-  // picked. The server still checks everything.
+  drawAddress();
+  // Offered once nothing is left to review, the customer and the contact are
+  // picked, and a deal has its addresses settled. The server still checks everything.
   byId("write-crm").hidden = view.note.locked || view.candidates.length === 0
     || view.candidates.some((c) => c.state === "pending")
     || (confirmed("account.name") !== null && (view.account_choice === null || changing))
-    || (confirmed("contact.name") !== null && (view.contact_choice === null || changingContact));
+    || (confirmed("contact.name") !== null && (view.contact_choice === null || changingContact))
+    || (hasDeal() && (view.address === null || !view.address.decided || changingAddress));
   byId("quote-area").hidden = !view.note.locked;
   drawQuotes();
   byId("candidates").replaceChildren(...view.candidates.map(drawCandidate));
@@ -362,7 +400,7 @@ function drawCustomer() {
     box.append(make("div", "value", withCity(choice)));
     const what = choice.created ? "Created in the CRM."
       : choice.crm_id === null ? "New customer: it will be created."
-      : "Already in the CRM: it will be linked and not changed.";
+      : "Already in the CRM: what it has will not be changed.";
     box.append(make("div", "reason", what));
     if (!choice.created) {
       box.append(makeButton("Change", "", () => {
@@ -439,6 +477,107 @@ function drawContact() {
   }
   list.append(makeButton("New contact: " + name, "", () => pickContact(null)));
   box.append(list);
+}
+
+// A confirmed product means the CRM gets a deal, and a deal needs addresses.
+function hasDeal() {
+  return view.candidates.some((c) => c.type === "item" && c.state === "confirmed");
+}
+
+// The two addresses: what the CRM has, and boxes for what it does not have. The
+// boxes start empty: nothing from the note or the AI is ever put in them.
+function drawAddress() {
+  byId("address-area").hidden = view.note.locked || !hasDeal() || view.account_choice === null || changing;
+  if (byId("address-area").hidden) return;
+
+  const state = view.address;
+  const key = view.note.id + " " + view.account_choice.crm_id;
+  if (key !== addressFor) {
+    addressFor = key;
+    changingAddress = false;
+    for (const name in addressBoxes) {
+      addressBoxes[name].input.value = state.answer !== null && state.answer[name] || "";
+    }
+    if (state.missing === null) lookAtAddress();
+  }
+
+  const box = byId("address-result");
+  box.replaceChildren();
+  const asking = state.missing !== null && (!state.decided || changingAddress);
+  byId("address-form").hidden = !asking;
+  if (state.missing === null) {
+    box.append(make("p", "hint", "The CRM has not been asked yet which addresses it has."));
+    box.append(makeButton("Check the CRM", "", lookAtAddress));
+    return;
+  }
+  for (const kind in ADDRESS_KINDS) {
+    const inCrm = oneLine(kind, state.known);
+    const typed = oneLine(kind, state.answer || {});
+    if (inCrm) box.append(make("div", "reason", ADDRESS_KINDS[kind] + " in the CRM: " + inCrm));
+    if (typed && !asking) box.append(make("div", "reason", ADDRESS_KINDS[kind] + ", will be added: " + typed));
+  }
+  if (state.missing.length === 0) {
+    box.append(make("div", "reason", "Both are complete. Nothing to add."));
+    return;
+  }
+  if (!asking) {
+    if (state.skipped) {
+      box.append(make("div", "warnline",
+        "Not complete yet. Add the rest in the CRM before making an estimate there."));
+    }
+    box.append(makeButton("Change", "", () => {
+      changingAddress = true;
+      draw();
+    }));
+    return;
+  }
+  box.append(make("p", "hint", "Fill in what the CRM does not have. What it has will not be changed."));
+  for (const name in addressBoxes) addressBoxes[name].row.hidden = !state.missing.includes(name);
+  for (const kind in ADDRESS_KINDS) {
+    byId(kind + "-title").hidden = !state.missing.some((name) => name.startsWith(kind));
+  }
+  // Copying is offered only for a whole address, never to complete half of another one.
+  byId("copy-billing").hidden = Object.keys(state.known).some((name) => name.startsWith("shipping"));
+}
+
+// "1 Main St, Tampa, FL, 33602, USA": the parts there are, in one line.
+function oneLine(kind, parts) {
+  return Object.keys(ADDRESS_PARTS).map((part) => parts[kind + "_" + part]).filter(Boolean).join(", ");
+}
+
+// Make the ten boxes. Done once, when the page opens.
+function setUpAddress() {
+  const box = byId("address-boxes");
+  for (const kind in ADDRESS_KINDS) {
+    const title = make("div", "label", ADDRESS_KINDS[kind]);
+    title.id = kind + "-title";
+    box.append(title);
+    if (kind === "shipping") {
+      const copy = makeButton("Same as billing", "", copyBilling);
+      copy.id = "copy-billing";
+      box.append(copy);
+    }
+    for (const part in ADDRESS_PARTS) {
+      const name = kind + "_" + part;
+      const input = make("input");
+      input.type = "text";
+      input.maxLength = part === "street" ? 250 : 100;
+      input.autocomplete = "off";  // the browser would offer his own address
+      const row = make("label", "address-row", ADDRESS_PARTS[part]);
+      row.append(input);
+      box.append(row);
+      addressBoxes[name] = {row, input};
+    }
+  }
+  byId("save-address").addEventListener("click", () => saveAddress(false));
+  byId("skip-address").addEventListener("click", () => saveAddress(true));
+}
+
+function copyBilling() {
+  for (const part in ADDRESS_PARTS) {
+    const billing = "billing_" + part;
+    addressBoxes["shipping_" + part].input.value = view.address.known[billing] || addressBoxes[billing].input.value;
+  }
 }
 
 // The company and the email tell two people with one name apart.
@@ -633,6 +772,7 @@ async function start() {
   byId("find-contact").addEventListener("click", findContact);
   byId("draft-quote").addEventListener("click", draftQuote);
   byId("new-note").addEventListener("click", newNote);
+  setUpAddress();
   setUpDictation();
 
   const answer = await call("GET", "/products");

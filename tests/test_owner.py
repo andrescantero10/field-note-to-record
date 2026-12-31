@@ -60,6 +60,7 @@ def test_with_no_owner_nothing_at_all_is_saved(app, monkeypatch, existing):
     note_id, _, dana = note_for_bayside(app, Contact("Dana"), phone="555-0199")
     if not existing:
         app.store.choose_account(note_id, REP, None)
+        app.no_address(note_id)
     pick(app, note_id, dana if existing else None)
     before = {m: app.crm.records(m) for m in MODULES}
     app.crm.calls.clear()

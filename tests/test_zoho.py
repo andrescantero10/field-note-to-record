@@ -24,6 +24,7 @@ from fieldnote.crm import (
     CrmSetupError,
     Deal,
     DuplicateContact,
+    FilledAccount,
     FilledContact,
     ZohoUser,
     Task,
@@ -58,11 +59,15 @@ def layout(layout_id, *fields, name="Standard", status="active"):
             "sections": [{"type": "used", "fields": list(fields)}]}
 
 
+ADDRESS = [f"{kind}_{part}" for kind in ("Billing", "Shipping")
+           for part in ("Street", "City", "State", "Code", "Country")]
+
+
 def standard_layouts():
     """Zoho's setup as the app expects it, with a few fields the app does not use."""
     return {
         "Accounts": [layout("71", field("Account_Name", True), field("Website"), field("Owner", True),
-                            field("Billing_City"), field("Shipping_City"))],
+                            *map(field, ADDRESS))],
         "Contacts": [layout("72", field("First_Name"), field("Last_Name", True), field("Email"),
                             field("Phone"), field("Account_Name"), field("Lead_Source"))],
         "Deals": [layout("73", field("Deal_Name", True), field("Pipeline", True), field("Stage", True),
@@ -124,8 +129,9 @@ class FakeZoho:
             return httpx2.Response(400, json={"data": [{"code": code, "status": "error",
                                                         "message": "bad", "details": {}}]})
         if request.method == "GET":
-            contact_id = request.url.path.removeprefix("/crm/v8/Contacts/")
-            found = [c for c in self.contacts if c["id"] == contact_id]
+            module, record_id = request.url.path.removeprefix("/crm/v8/").split("/")
+            records = {"Contacts": self.contacts, "Accounts": self.accounts}[module]
+            found = [r for r in records if r["id"] == record_id]
             return httpx2.Response(200, json={"data": found}) if found else httpx2.Response(204)
         if request.url.path.startswith("/crm/v8/Contacts"):
             (sent,) = json.loads(request.content)["data"]
@@ -411,7 +417,7 @@ def test_the_app_writes_these_fields_and_no_others(crm, zoho):
     # Every record as full as it can be, new and updated. Zoho works out
     # amounts, costs, commissions and regions itself; the app must not.
     for existing_id in (None, "5551234"):
-        crm.save_account(Account("A", "901"), existing_id)
+        crm.save_account(Account("A", "901", FULL), existing_id)
         crm.save_contact(Contact("Priya Shah", "p@x.example", "555-0142", "1001", "901"), existing_id)
         crm.save_deal(Deal("D", "1001", "1002", "Trade Show", "901"), existing_id)
     crm.create_task(Task("T", date(2026, 11, 20), "1003", "1002", "901"))
@@ -421,7 +427,7 @@ def test_the_app_writes_these_fields_and_no_others(crm, zoho):
         sent.setdefault(path.split("/")[3], set()).update(body["data"][0])
         assert "trigger" not in body  # left out, so Zoho runs its own rules as for any save
     assert sent == {
-        "Accounts": {"Account_Name", "Owner"},
+        "Accounts": {"Account_Name", "Owner", *ADDRESS},
         "Contacts": {"First_Name", "Last_Name", "Email", "Phone", "Account_Name", "Owner"},
         "Deals": {"Deal_Name", "Pipeline", "Stage", "Account_Name", "Contact_Name", "Lead_Source", "Owner"},
         "Tasks": {"Owner", "Subject", "Due_Date", "What_Id", "$se_module", "Who_Id"},
@@ -452,18 +458,17 @@ def test_a_new_name_in_the_file_is_the_name_sent(zoho, tmp_path):
     ids = {"Accounts": "71", "Contacts": "72", "Deals": "73", "Tasks": "74"}
     zoho.layouts = {module: [layout(ids[module], *map(field, fields.values()))]
                     for module, fields in renamed["fields"].items()}
-    zoho.layouts["Accounts"][0]["sections"][0]["fields"] += [field("Billing_City"), field("Shipping_City")]
     zoho.layouts["Contacts"][0]["sections"][0]["fields"] += [field("Lead_Source")]
     client = make_client(zoho, names=load_zoho_names(write_names(tmp_path, renamed)))
     client.connect()
 
-    client.save_account(Account("A"))
+    client.save_account(Account("A", address={"shipping_code": "33431"}))
     client.save_contact(Contact("Priya Shah", "p@x.example", "555-0142", "1001"))
     client.save_deal(Deal("D", "1001", "1002", "Trade Show"))
     client.create_task(Task("T", date(2026, 11, 20), "1003", "1002"))
 
     account, contact, deal, task = [body for _, _, body in zoho.record_calls()]
-    assert account["data"] == [{"X_Account_Name": "A"}]
+    assert account["data"] == [{"X_Account_Name": "A", "X_Shipping_Code": "33431"}]
     assert contact == {"data": [{"X_First_Name": "Priya", "X_Last_Name": "Shah", "X_Email": "p@x.example",
                                  "X_Phone": "555-0142", "X_Account_Name": {"id": "1001"}}]}
     assert deal["data"] == [{"X_Deal_Name": "D", "Pipeline": "Rentals", "Stage": "New Rental",
@@ -522,8 +527,9 @@ def _with(value, *path):
     _with("Deal Name", "fields", "Deals", "name"),  # a label, not the name Zoho's API uses
     _with("Sales", "new_deal"),
     _with({}, "read_only"),
-    _with({"Accounts": {"shipping_city": "Shipping_City", "billing_city": "Total_Cost"}}, "read_only"),
-    _with({"Accounts": {"shipping_city": "Shipping_City"}}, "read_only"),
+    _with({"Accounts": {"shipping_city": "Shipping_City"}, "Contacts": {"lead_source": "Lead_Source"}}, "read_only"),
+    _with("Total_Cost", "fields", "Accounts", "billing_city"),
+    _with({"name": "Account_Name"}, "fields", "Accounts"),  # no address
     _with({}, "read_only", "Contacts"),
     _with([], "fields"),
 ])
@@ -607,13 +613,13 @@ def test_any_missing_field_stops_the_write(zoho, module, name):
     assert refused_setup(zoho) == f"Zoho no longer has the field {name} on {module}"
 
 
-@pytest.mark.parametrize("name", ["Billing_City", "Shipping_City"])
-def test_a_missing_field_the_app_only_reads_stops_the_write_too(zoho, name):
+@pytest.mark.parametrize("name", ADDRESS)
+def test_a_missing_address_field_stops_the_write_too(zoho, name):
     drop_field(zoho, "Accounts", name)
     assert refused_setup(zoho) == f"Zoho no longer has the field {name} on Accounts"
 
 
-def test_a_field_the_app_only_reads_may_not_be_required(zoho):
+def test_an_address_field_may_not_be_required(zoho):  # he may not have the address yet
     drop_field(zoho, "Accounts", "Billing_City")
     add_field(zoho, "Accounts", field("Billing_City", True))
     assert "requires Billing_City on Accounts" in refused_setup(zoho)
@@ -928,6 +934,83 @@ def test_only_a_new_deal_gets_a_lead_source(crm, zoho):
     assert ["Lead_Source" in body["data"][0] for _, _, body in zoho.record_calls()] == [True, False, False]
 
 
+# --- The addresses -------------------------------------------------------------------------------
+
+
+FULL = {name.lower(): f"some {name}" for name in ADDRESS}
+
+
+def zoho_address(number, **has):
+    return {"id": str(number), "Account_Name": "Bayside", **dict.fromkeys(ADDRESS), **has}
+
+
+def test_an_address_is_sent_only_when_an_account_is_created(crm, zoho):
+    crm.save_account(Account("A", address=FULL))
+    crm.save_account(Account("A", address=FULL), "5551234")
+    created, updated = [body["data"][0] for _, _, body in zoho.record_calls()]
+    assert created == {"Account_Name": "A"} | {name: f"some {name}" for name in ADDRESS}
+    assert updated == {"Account_Name": "A"}
+
+
+def test_read_address_changes_nothing(crm, zoho):
+    zoho.accounts = [zoho_address(501, Billing_City="Tampa", Shipping_Street="")]
+    assert crm.read_address("501") == dict.fromkeys(FULL) | {"billing_city": "Tampa"}
+    assert zoho.record_calls() == []
+
+
+def test_fill_account_sends_only_the_empty_parts(crm, zoho):
+    zoho.accounts = [zoho_address(501, Billing_City="Tampa", Billing_State="FL", Billing_Code=" ")]
+    done = crm.fill_account("501", {"billing_city": "Miami", "billing_state": "FL", "billing_code": "33602"})
+    assert done == FilledAccount(filled=("billing_code",), kept=("billing_city",))
+    assert zoho.record_calls() == [("PUT", "/crm/v8/Accounts/501", {"data": [{"Billing_Code": "33602"}]})]
+
+
+def test_fill_account_with_nothing_empty_sends_nothing(crm, zoho):
+    zoho.accounts = [zoho_address(501, Billing_City="Tampa")]
+    assert crm.fill_account("501", {"billing_city": "Tampa"}) == FilledAccount((), ())
+    assert zoho.record_calls() == []
+
+
+def test_a_hidden_or_odd_address_is_never_taken_as_empty(crm, zoho):
+    hidden = zoho_address(501)
+    del hidden["Shipping_State"]
+    for answer in (hidden, zoho_address(501, Billing_City=5), zoho_address(502) | {"id": 501}):
+        zoho.accounts = [answer]
+        with pytest.raises(CrmError):
+            crm.read_address("501")
+        with pytest.raises(CrmError):
+            crm.fill_account("501", FULL)
+    assert zoho.record_calls() == []
+
+
+def test_an_answer_about_another_customer_is_refused(zoho):
+    def mixed_up(request):
+        if request.method == "GET" and request.url.path == "/crm/v8/Accounts/501":
+            return httpx2.Response(200, json={"data": [zoho_address(502, Billing_City="Tampa")]})
+        return zoho(request)
+    client = make_client(mixed_up)
+    client.connect()
+    with pytest.raises(CrmError, match="unreadable"):
+        client.read_address("501")
+
+
+@pytest.mark.parametrize("account_id", ["mock-1", "", None, "501/../502", 501])
+def test_an_address_needs_a_real_account_id(crm, zoho, account_id):
+    before = len(zoho.requests)
+    with pytest.raises(CrmError, match="not a Zoho record id"):
+        crm.read_address(account_id)
+    with pytest.raises(CrmError, match="not a Zoho record id"):
+        crm.fill_account(account_id, FULL)
+    assert len(zoho.requests) == before
+
+
+def test_addresses_need_a_connection(zoho):
+    for attempt in (lambda c: c.read_address("501"), lambda c: c.fill_account("501", FULL)):
+        with pytest.raises(CrmError, match="not connected"):
+            attempt(make_client(zoho))
+    assert zoho.requests == []
+
+
 # --- The owner of what the app creates -----------------------------------------------------------
 
 
@@ -1127,6 +1210,7 @@ def test_the_writer_sends_a_reviewed_note_to_zoho_once(crm, zoho, tmp_path):
             zoho.contacts = [zoho_contact(888, "Priya", "Shah", lead_source="Trade Show")]
             assert [p.crm_id for p in writer.find_contacts(note.id, "sales_rep", "Priya Shah")] == ["888"]
             store.choose_contact(note.id, "sales_rep", None)  # another person: a new contact
+            store.enter_address(note.id, "sales_rep", {"shipping_city": "Tampa"}, skip=True)
 
             first = writer.write_note(note.id, "sales_rep")
             again = writer.write_note(note.id, "sales_rep")
@@ -1135,6 +1219,8 @@ def test_the_writer_sends_a_reviewed_note_to_zoho_once(crm, zoho, tmp_path):
     assert [p for _, p, _ in zoho.record_calls()] == [
         "/crm/v8/Accounts", "/crm/v8/Contacts", "/crm/v8/Deals", "/crm/v8/Tasks"]
     assert all(body["data"][0]["Owner"] == {"id": "901"} for _, _, body in zoho.record_calls())
+    assert zoho.record_calls()[0][2]["data"] == [
+        {"Account_Name": "Northgate Foods", "Shipping_City": "Tampa", "Owner": {"id": "901"}}]
     account_id, contact_id, deal_id, _ = [r.crm_id for r in first.records]
     assert zoho.record_calls()[2][2]["data"][0]["Account_Name"] == {"id": account_id}
     assert zoho.record_calls()[3][2]["data"][0]["What_Id"] == {"id": deal_id}

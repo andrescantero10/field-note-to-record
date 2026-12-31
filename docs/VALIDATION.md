@@ -8,9 +8,9 @@ Solution Design Report.
 
 | Evidence | Result |
 |---|---|
-| Automated tests | **1,658 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
+| Automated tests | **1,773 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
 | Hostile inputs | 10 sample notes × 11 hostile model answers, run three ways (330 runs): nothing bad happened in any of them |
-| Deliberate breaks ("mutation checks") | Over 360 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
+| Deliberate breaks ("mutation checks") | Over 410 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
 | Real model calls | 4 calls to Claude Opus 5.5 with invented notes; one result led to a code change |
 | Real CRM | Records written to a Zoho CRM Developer Edition org and checked in Zoho |
 | Manual checks | The phone page driven in a real browser at phone size, normal and failure paths |
@@ -20,18 +20,19 @@ Solution Design Report.
 | File | Tests | What it proves |
 |---|---|---|
 | `test_injection.py` | 339 | Hostile notes and a hostile model cannot confirm, write, quote, price or approve anything |
-| `test_api.py` | 253 | Every web route: who may call it, bad input, refusals, the customer and contact search and pick, the write and quote routes |
+| `test_api.py` | 285 | Every web route: who may call it, bad input, refusals, the customer and contact search and pick, the addresses, the write and quote routes |
 | `test_extraction.py` | 78 | Spans come from the note, "not stated" when absent, only allowed keys survive, no prices |
 | `test_candidates.py` | 66 | Confirm, reject, edit; the one-by-one rule; the author-only rule; the lock |
-| `test_crm.py` | 76 | The CRM adapter has five actions that write and three lookups only; a known email is refused, never overwritten; the mock behaves like the real CRM |
-| `test_zoho.py` | 189 | The live Zoho client against a fake Zoho: the org check, tokens only to Zoho's servers, the exact fields written, a new deal's pipeline and stage, mistakes in the names file, the check of Zoho's setup before every write, the customer and contact searches, filling in only what is empty, the owner of a new record, refusals, retry on an expired token |
-| `test_page.py` | 58 | The page never turns text into code, loads nothing from another site, and never picks a customer or a contact by itself |
+| `test_crm.py` | 84 | The CRM adapter has six actions that write and four lookups only; a known email is refused, never overwritten; the mock behaves like the real CRM |
+| `test_zoho.py` | 220 | The live Zoho client against a fake Zoho: the org check, tokens only to Zoho's servers, the exact fields written, a new deal's pipeline and stage, mistakes in the names file, the check of Zoho's setup before every write, the customer and contact searches, filling in only what is empty, the owner of a new record, the addresses, refusals, retry on an expired token |
+| `test_page.py` | 61 | The page never turns text into code, loads nothing from another site, and never picks a customer or a contact, or saves an address, by itself |
+| `test_address.py` | 41 | A deal waits until the addresses are settled, only the missing parts are asked and added, what the CRM has is kept, skipping has to be said |
 | `test_owner.py` | 10 | What the app creates belongs to the note's author, what was there keeps its owner, and with no owner nothing is saved |
 | `test_contacts.py` | 36 | No write until the contact is picked, an existing contact is never overwritten, who may pick, what undoes a pick, the lead source |
 | `test_llm.py` | 49 | The model adapter, its fake, and how model errors are handled |
 | `test_catalog.py` | 40 | Dated prices, discontinued and future products, hard stops |
 | `test_pricing.py` | 36 | Line tax, totals and discount, including worked examples from the spec and random properties |
-| `test_writer.py` | 54 | No write until the customer is picked, an existing customer is never changed, write once, policy check before every CRM call, retry after a failure, lock |
+| `test_writer.py` | 54 | No write until the customer is picked, an existing customer is not changed, write once, policy check before every CRM call, retry after a failure, lock |
 | `test_validation.py` | 170 | The independent checker: worked examples, one figure tampered at a time, bad data, broken catalogs, random quotes |
 | `test_quotes.py` | 99 | A written note priced exactly as the engine prices it (worked example A); refusals; a stored quote cannot be changed; every quote is checked, and a wrong one fails for good; release, and who may approve or decline a discount |
 | `test_boundaries.py` | 40 | Which module may import a model SDK, an HTTP library or the CRM adapter |
@@ -139,6 +140,7 @@ show the tests notice. Examples, and the counts recorded per task in
 | Zoho setup check | 30 | a missing stage ignored; a new required field ignored; on-screen labels compared instead of stored names |
 | Finding the customer | 40 | the page picking a single match; a failed search taken as "nothing found"; a pick kept after the name was edited |
 | Finding the contact | 46 | a filled phone overwritten; a hidden field taken as empty; "new" accepted for a known email |
+| The addresses | 50 | a filled part overwritten; one customer's answer used for another; a hidden part taken as empty; the address itself written in the log |
 | The record owner | 27 | an update changing the owner; someone no longer active accepted; a contact filled in before the owner was known |
 
 Two breaks were not caught and both were examined: one did not actually change
@@ -199,6 +201,6 @@ real phone, and automated browser tests.
 
 ```bash
 pip install -e ".[dev]"
-pytest                          # all 1,658 tests, offline
+pytest                          # all 1,773 tests, offline
 pytest tests/test_injection.py  # the hostile-input matrix only
 ```

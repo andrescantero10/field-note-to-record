@@ -91,10 +91,14 @@ sequenceDiagram
     W->>CRM: policy check (crm.search), then search by email and name
     Rep->>API: POST /notes/{id}/contact (one of those found, or "new")
     API->>Store: save the pick (crm.choose_contact, green)
+    Rep->>API: POST /notes/{id}/address/look (an existing customer and a deal)
+    API->>W: read which addresses the customer has (crm.search, green)
+    Rep->>API: POST /notes/{id}/address (the missing parts, or "not yet")
+    API->>Store: save what was typed (crm.enter_address, green)
     Rep->>API: POST /notes/{id}/write ("Write to CRM")
     API->>W: write this note, as this user
-    W->>W: refuse if anything is pending or the customer or contact is not picked
-    Note over W: an existing customer is linked, never sent;<br/>an existing contact only gets an empty email or phone filled in
+    W->>W: refuse if anything is pending the customer or contact is not picked,<br/>or a deal has no settled addresses
+    Note over W: an existing customer only gets the empty parts of its addresses filled in;<br/>an existing contact only gets an empty email or phone filled in
     loop account, contact, deal, task
         W->>W: policy check (crm.upsert, yellow: author only)
         W->>CRM: before the first save only: which CRM user is the author?
@@ -111,7 +115,7 @@ model returns can change it (FR-39). An action type missing from the table is re
 
 | Color | Meaning | Action types |
 |---|---|---|
-| Green | Runs and is logged | `note.submit`, `extraction.run`, `candidate.edit`, `candidate.reject`, `candidate.confirm`, `crm.search`, `crm.choose_account`, `crm.choose_contact`, `quote.draft`, `quote.validate`, `quote.request_approval`, `audit.export` |
+| Green | Runs and is logged | `note.submit`, `extraction.run`, `candidate.edit`, `candidate.reject`, `candidate.confirm`, `crm.search`, `crm.choose_account`, `crm.choose_contact`, `crm.enter_address`, `quote.draft`, `quote.validate`, `quote.request_approval`, `audit.export` |
 | Yellow | The owner of the record must be the one confirming | `crm.upsert`, `quote.release` |
 | Red | A different, named person must approve; self-approval is refused and logged (FR-37) | `quote.release_discounted`, `quote.decline_discounted` (approver: owner) |
 

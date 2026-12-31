@@ -22,6 +22,7 @@ APPROVED = {
     "crm.search": (Tier.GREEN, None),
     "crm.choose_account": (Tier.GREEN, None),
     "crm.choose_contact": (Tier.GREEN, None),
+    "crm.enter_address": (Tier.GREEN, None),
     "crm.upsert": (Tier.YELLOW, None),
     "quote.draft": (Tier.GREEN, None),
     "quote.validate": (Tier.GREEN, None),

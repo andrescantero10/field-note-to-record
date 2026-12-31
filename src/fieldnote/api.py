@@ -15,6 +15,8 @@ request cannot get around them by coming through the web.
     POST /notes/{id}/account            pick one of those customers, or say it is new
     POST /notes/{id}/contacts/search    look for the note's contact in the CRM
     POST /notes/{id}/contact            pick one of those people, or say it is new
+    POST /notes/{id}/address/look       read which addresses that customer has
+    POST /notes/{id}/address            save the parts the CRM does not have
     POST /notes/{id}/write              write the reviewed note to the CRM
     POST /notes/{id}/quote              draft a quote from a written note, and check it
     GET  /notes/{id}/quotes             the note's quotes
@@ -58,6 +60,7 @@ from fieldnote import __version__
 from fieldnote.audit import AuditLog
 from fieldnote.candidates import (
     AccountChoice,
+    AddressState,
     Candidate,
     CandidateStore,
     ContactChoice,
@@ -133,6 +136,12 @@ class PickIn(_Body):
     crm_id: str | None
 
 
+class AddressIn(_Body):
+    # skip: he does not have the rest yet. No default: leaving it out means nothing.
+    parts: dict[str, Annotated[str, StringConstraints(max_length=500)]]
+    skip: bool
+
+
 class QuoteIn(_Body):
     # Dollars as text, like "500" or "500.00": digits, at most two decimals.
     # Text, not a number, so it never passes through a float on the way in.
@@ -191,6 +200,10 @@ def _contact_json(choice: ContactChoice | None) -> dict[str, Any] | None:
     return None if choice is None else asdict(choice)
 
 
+def _address_json(state: AddressState | None) -> dict[str, Any] | None:
+    return None if state is None else asdict(state)
+
+
 def _note_json(store: CandidateStore, note_id: int) -> dict[str, Any]:
     note = store.get_note(note_id)
     return {
@@ -204,6 +217,7 @@ def _note_json(store: CandidateStore, note_id: int) -> dict[str, Any]:
         "candidates": [_candidate_json(c) for c in store.candidates(note_id)],
         "account_choice": _choice_json(store.account_choice(note_id)),
         "contact_choice": _contact_json(store.contact_choice(note_id)),
+        "address": _address_json(store.address(note_id)),
     }
 
 
@@ -281,13 +295,13 @@ def create_app(
         s.store.save_extraction(note.id, extraction)
         return _note_json(s.store, note.id)
 
-    def search(s: _Services, name: str, look: Callable[[Writer], tuple]) -> Any:
-        """Open the CRM, search it, and answer with what was found."""
+    def search(s: _Services, look: Callable[[Writer], Any]) -> Any:
+        """Open the CRM, look something up, and answer with what was found."""
         try:
             with closing(open_crm()) as crm, Writer(
                 db_path, store=s.store, crm=crm, policy=s.policy, audit=s.audit
             ) as writer:
-                return {name: [asdict(found) for found in look(writer)]}
+                return look(writer)
         except CrmSetupError:
             raise
         except CrmError:
@@ -391,7 +405,8 @@ def create_app(
             return _error(503, CRM_NOT_SET_UP)
         with open_services() as s:
             s.store.note_to_search(note_id, actor)  # refuse before calling the CRM
-            return search(s, "accounts", lambda writer: writer.find_accounts(note_id, actor, body.text))
+            return search(s, lambda writer: {
+                "accounts": [asdict(a) for a in writer.find_accounts(note_id, actor, body.text)]})
 
     @app.post("/notes/{note_id}/account")
     def choose_account(note_id: NoteId, body: PickIn, actor: Actor) -> Any:
@@ -404,12 +419,26 @@ def create_app(
             return _error(503, CRM_NOT_SET_UP)
         with open_services() as s:
             s.store.contact_to_search(note_id, actor)  # refuse before calling the CRM
-            return search(s, "contacts", lambda writer: writer.find_contacts(note_id, actor, body.text))
+            return search(s, lambda writer: {
+                "contacts": [asdict(p) for p in writer.find_contacts(note_id, actor, body.text)]})
 
     @app.post("/notes/{note_id}/contact")
     def choose_contact(note_id: NoteId, body: PickIn, actor: Actor) -> Any:
         with open_services() as s:
             return _contact_json(s.store.choose_contact(note_id, actor, body.crm_id))
+
+    @app.post("/notes/{note_id}/address/look")
+    def look_up_address(note_id: NoteId, actor: Actor) -> Any:
+        if open_crm is None:
+            return _error(503, CRM_NOT_SET_UP)
+        with open_services() as s:
+            s.store.address_to_look_up(note_id, actor)  # refuse before calling the CRM
+            return search(s, lambda writer: _address_json(writer.find_address(note_id, actor)))
+
+    @app.post("/notes/{note_id}/address")
+    def enter_address(note_id: NoteId, body: AddressIn, actor: Actor) -> Any:
+        with open_services() as s:
+            return _address_json(s.store.enter_address(note_id, actor, body.parts, body.skip))
 
     @app.post("/notes/{note_id}/write")
     def write_to_crm(note_id: NoteId, actor: Actor) -> Any:

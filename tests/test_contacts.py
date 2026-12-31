@@ -56,6 +56,7 @@ def note_for_bayside(app, *people, email=None, phone=None):
         set_field(app, note_id, "contact.phone", phone)
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, account)
+    app.no_address(note_id)
     app.crm.calls.clear()
     return note_id, account, *ids
 

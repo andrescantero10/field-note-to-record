@@ -86,12 +86,19 @@ class App:
             self.store.save_account_search(c["account"].note_id, ())
             self.store.choose_account(c["account"].note_id, author, None)  # a new customer
             self.new_contact(c["account"].note_id, author)
+            self.no_address(c["account"].note_id, author)
         return c
 
     def new_contact(self, note_id, author=REP):
         """Say the contact is new, after a search that found nobody."""
         self.store.save_contact_search(note_id, ())
         self.store.choose_contact(note_id, author, None)
+
+    def no_address(self, note_id, author=REP):
+        """Say he does not have the addresses, after a look that found none."""
+        if self.store.account_choice(note_id).crm_id is not None:
+            self.store.save_address_look(note_id, {})
+        self.store.enter_address(note_id, author, {}, skip=True)
 
     def crm_log(self):
         """The audit entries about CRM writes, as (actor, outcome, details)."""
@@ -549,6 +556,7 @@ def test_an_existing_customer_is_linked_and_left_as_it_is(app):
     found = app.writer.find_accounts(note_id, REP, "Bayside Packaging")
     choice = app.store.choose_account(note_id, REP, bayside)
     app.new_contact(note_id)
+    app.no_address(note_id)
     result = app.writer.write_note(note_id, REP)
 
     assert found == (FoundAccount(bayside, "Bayside Packaging, Boca", None),)
@@ -570,6 +578,7 @@ def test_a_new_customer_is_created_even_beside_one_with_the_same_name(app):
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, None)
     app.new_contact(note_id)
+    app.no_address(note_id)
 
     result = app.writer.write_note(note_id, REP)
 
@@ -708,12 +717,14 @@ def test_the_pick_can_change_after_a_half_finished_write(app, monkeypatch):
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, first)
     app.new_contact(note_id)
+    app.no_address(note_id)
     monkeypatch.setattr(app.crm, "save_deal", lambda *a: (_ for _ in ()).throw(CrmError("no")))
     with pytest.raises(CrmError):
         app.writer.write_note(note_id, REP)
     monkeypatch.undo()
 
     app.store.choose_account(note_id, REP, second)
+    app.no_address(note_id)  # the first customer's answer does not count
     app.writer.write_note(note_id, REP)
 
     assert [f["account_id"] for f in fields_of(app, "Contacts") + fields_of(app, "Deals")] == [second, second]
@@ -726,6 +737,7 @@ def test_an_account_the_app_already_created_cannot_be_swapped(app, monkeypatch):
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, None)
     app.new_contact(note_id)
+    app.no_address(note_id)
     monkeypatch.setattr(app.crm, "save_deal", lambda *a: (_ for _ in ()).throw(CrmError("no")))
     with pytest.raises(CrmError):
         app.writer.write_note(note_id, REP)
@@ -743,6 +755,7 @@ def test_a_written_note_keeps_its_customer(app, tmp_path):
     app.writer.find_accounts(note_id, REP, "Bayside")
     app.store.choose_account(note_id, REP, bayside)
     app.new_contact(note_id)
+    app.no_address(note_id)
     app.writer.write_note(note_id, REP)
 
     app.crm.calls.clear()
@@ -773,6 +786,7 @@ def test_a_known_contact_is_not_moved_to_a_duplicate_customer(app):
     app.store.choose_account(note_id, REP, bayside)
     app.writer.find_contacts(note_id, REP, "Dana")
     app.store.choose_contact(note_id, REP, dana)
+    app.no_address(note_id)
     app.writer.write_note(note_id, REP)
     assert len(app.crm.records("Accounts")) == 1
     assert [c["account_id"] for c in fields_of(app, "Contacts")] == [bayside]

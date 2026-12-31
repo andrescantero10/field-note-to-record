@@ -83,11 +83,11 @@ holds real company details: never commit it or copy from it into a tracked file.
 | `src/fieldnote/config.py` | Reads `.env` and environment variables into settings (values are secrets) |
 | `scripts/try_extraction.py` | Manual check: run one extraction and print the result |
 | `src/fieldnote/extraction.py` | Note to checked candidates: spans computed by code, whitelist of keys, no prices |
-| `src/fieldnote/candidates.py` | Candidate store: notes, suggestions, confirm/reject/edit, one-by-one rule, author-only rule, the picked customer and contact, lock |
-| `src/fieldnote/crm.py` | CRM adapter: the only module that may talk to Zoho; five actions that write and three lookups that only read; mock client and live Zoho client (org check: allowed org only, never production) |
+| `src/fieldnote/candidates.py` | Candidate store: notes, suggestions, confirm/reject/edit, one-by-one rule, author-only rule, the picked customer and contact, the typed addresses, lock |
+| `src/fieldnote/crm.py` | CRM adapter: the only module that may talk to Zoho; six actions that write and four lookups that only read; mock client and live Zoho client (org check: allowed org only, never production) |
 | `src/fieldnote/zoho_names.json` | The names Zoho uses: pipeline and first stage of a new deal, and every field the app writes. `crm.py` refuses a file with a mistake or a money field |
 | `scripts/zoho_connect.py` | One-time setup: trades a Zoho code for a refresh token, shows the org, saves settings to `.env` |
-| `src/fieldnote/writer.py` | Writer: the one module that calls the CRM adapter; finds the customer and the contact, policy check before every call; never writes twice; never changes an existing customer; only fills in an existing contact's empty email or phone; new records belong to the note's author; locks the note |
+| `src/fieldnote/writer.py` | Writer: the one module that calls the CRM adapter; finds the customer and the contact, policy check before every call; never writes twice; only fills in the empty parts of an existing customer's addresses; only fills in an existing contact's empty email or phone; new records belong to the note's author; locks the note |
 | `src/fieldnote/api.py` | Web API (FastAPI): routes over the store, extraction and writer; holds no rules of its own; never imports `crm` |
 | `src/fieldnote/main.py` | Starts the web API from `.env` (`uvicorn --factory fieldnote.main:app`) |
 | `src/fieldnote/static/` | The phone page: `index.html`, `app.js`, `app.css`. Text is shown with `textContent` only |

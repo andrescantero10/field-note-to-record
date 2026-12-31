@@ -97,6 +97,7 @@ class App:
         self.store.choose_account(note.id, author, None)  # a new customer
         self.store.save_contact_search(note.id, ())
         self.store.choose_contact(note.id, author, None)  # and a new contact
+        self.store.enter_address(note.id, author, {}, skip=True)
         if write:
             self.writer.write_note(note.id, author)
         return note.id

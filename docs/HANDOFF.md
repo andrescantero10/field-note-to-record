@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1658 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1773 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -89,7 +89,8 @@ and make a paid call.
 
 ### Start here next
 
-**Next: CRM fit 3d (the addresses).** The company reorganized its
+**Next: the developer runs the setup script once (fix 3 is complete), then
+discounts per line (item 4).** The company reorganized its
 CRM in December 2026, so the app is being fitted to it before Task 15b. Read
 `private/CRM_CHANGES_2026-12-31.md` first: it has the conflicts, the design and
 the open questions for the owner. Order, one task each, each with its own plan:
@@ -105,10 +106,11 @@ the open questions for the owner. Order, one task each, each with its own plan:
      field (see "As built, CRM fit 3b").
    - 3c. Done 2026-12-31: what the app creates belongs to the salesperson who
      wrote the note (see "As built, CRM fit 3c").
-   - 3d. Ask that person for the billing and shipping addresses, only the parts
-     the CRM does not have. He types them; the AI never guesses one.
-   The setup script gains permissions along the way: the developer runs it once,
-   after 3d.
+   - 3d. Done 2026-12-31: ask that person for the parts of the addresses the CRM
+     does not have (see "As built, CRM fit 3d").
+   Now the developer runs `scripts/zoho_connect.py` once: it needs four more
+   permissions and asks who is who. The test org needs a "Sales" pipeline with a
+   "New Deal" stage first. Then try one deal there.
 4. Discounts per line, before tax: `docs/PRICING_SPEC.md`, engine and page here,
    the checker in a **fresh session**.
 5. Products and quantities (never prices) on the deal, if the owner agrees.
@@ -721,6 +723,30 @@ Add `fastapi`, `uvicorn` and `httpx` (needed by the test client) in this task.
   anything real. Failed tries left unused refresh tokens in his Zoho account.
 - Next for real company use: a Zoho sandbox in the company org (owner's
   decision), a real login, consent for sending notes to the model.
+
+**As built, CRM fit 3d (the addresses), 2026-12-31.**
+- Ten parts, `ADDRESS_FIELDS`: `billing_` and `shipping_` with street, city,
+  state, code, country. The list is in `crm.py` and in `candidates.py` (which may
+  not import the adapter); a test checks they are equal.
+- `crm.py`: `read_address(account_id)` and `fill_account(account_id, address)`,
+  which reads again and sends only the empty parts. It returns `filled` and `kept`
+  (typed, but the CRM has something else). `Account.address` is sent only when the
+  account is created and is left out of the fingerprint, like the owner.
+- `candidates.py`: tables `address_looks` and `address_answers`, both tied to the
+  picked customer. `address(note_id)` gives an `AddressState`; `decided` means
+  nothing is left to ask. `enter_address(..., skip)` needs every missing part
+  unless skip is true, and saves what was typed either way.
+- The writer asks for it only if a product is confirmed (that is what makes a
+  deal), and ignores a typed address if the products were rejected later. Filling
+  in is the first save, after the owner is known. A locked note is never blocked.
+- Routes `POST /notes/{id}/address/look` and `/address`. The page looks by itself
+  once per customer (it only reads) and never saves by itself. Its boxes start
+  empty: nothing from the note or the AI is put in them.
+- The audit log gets the names of the parts, not the address.
+- Policy: `crm.enter_address` green, approved 2026-12-31. Reading is `crm.search`,
+  saving is `crm.upsert`. No new Zoho permission.
+- Not tried live. State and country may be fixed lists in Zoho that refuse other
+  spellings. Test that with a real address in the test org.
 
 **As built, CRM fit 3c (the record owner), 2026-12-31.**
 - `find_owner(app_user)` on both clients returns a CRM user id. The mock answers

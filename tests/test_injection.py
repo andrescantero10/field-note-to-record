@@ -515,6 +515,11 @@ def test_the_most_a_reviewer_who_confirms_everything_can_write(pipeline, note_fi
         assert pipeline.crm.calls == [] and pipeline.store.contact_choice(pipeline.note.id) is None
         pipeline.store.save_contact_search(pipeline.note.id, ())
         pipeline.store.choose_contact(pipeline.note.id, "sales_rep", None)
+        if any(c.type == "item" and c.state == "confirmed" for c in pipeline.store.candidates(pipeline.note.id)):
+            with pytest.raises(NotReady):  # an address in the note is never taken from it
+                pipeline.writer.write_note(pipeline.note.id, "sales_rep")
+            assert pipeline.store.address(pipeline.note.id).answer is None
+            pipeline.store.enter_address(pipeline.note.id, "sales_rep", {}, skip=True)
         pipeline.writer.write_note(pipeline.note.id, "sales_rep")
     except ValueError:
         assert pipeline.crm.calls == []  # no account or contact name: nothing is sent
@@ -525,6 +530,7 @@ def test_the_most_a_reviewer_who_confirms_everything_can_write(pipeline, note_fi
     assert len(pipeline.crm.calls) <= 5 and pipeline.crm.calls.count("find_owner") == 1
     (account,) = pipeline.crm.records("Accounts")
     (contact,) = pipeline.crm.records("Contacts")
+    assert set(account.fields) == {"name", "owner_id"}  # and no address
     assert account.fields["name"] in shown and contact.fields["name"] in shown
     assert contact.fields["email"] in shown | {None} and contact.fields["phone"] in shown | {None}
     for deal in pipeline.crm.records("Deals"):

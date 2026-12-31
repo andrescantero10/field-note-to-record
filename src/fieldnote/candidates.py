@@ -22,7 +22,10 @@ Rules enforced here, so no other part of the app can skip them:
   pick is tied to the confirmed account name, so editing the name undoes it.
 - The contact is picked the same way, after the customer. That pick is tied to
   the contact's name and email and to the customer.
-- Every confirm, reject, edit and pick passes the policy check first, which also
+- The parts of the customer's addresses that the CRM lacks are typed by that same
+  person. They never come from the note or the AI. He may leave parts out only by
+  saying so. An answer is tied to the picked customer.
+- Every confirm, reject, edit, pick and typed address passes the policy check first, which also
   writes it to the audit log.
 - After a note is locked, nothing about it can change.
 
@@ -46,6 +49,13 @@ from fieldnote.extraction import MAX_NOTE_CHARS, MAX_QUANTITY, Extraction
 from fieldnote.policy import ActionRefused, ActionRequest, PolicyEngine
 
 MAX_VALUE_CHARS = 500
+
+# The parts of a customer's two addresses. test_address.py checks that the CRM
+# adapter has the same list; this module may not import it.
+ADDRESS_FIELDS = tuple(f"{kind}_{part}" for kind in ("billing", "shipping")
+                       for part in ("street", "city", "state", "code", "country"))
+MAX_STREET_CHARS = 250
+MAX_ADDRESS_CHARS = 100  # every other part
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes (
@@ -158,6 +168,32 @@ BEGIN SELECT RAISE(ABORT, 'the note is locked'); END;
 CREATE TRIGGER IF NOT EXISTS contact_choices_no_delete BEFORE DELETE ON contact_choices
 WHEN EXISTS (SELECT 1 FROM note_locks WHERE note_id = OLD.note_id)
 BEGIN SELECT RAISE(ABORT, 'the note is locked'); END;
+
+-- The addresses the CRM had for the picked customer, and what the note's author
+-- typed for the parts it did not have. customer: a CRM id, or 'new'.
+CREATE TABLE IF NOT EXISTS address_looks (
+    note_id   INTEGER PRIMARY KEY REFERENCES notes(id),
+    customer  TEXT NOT NULL,
+    known     TEXT NOT NULL,     -- JSON: {part: text}, only the parts it had
+    looked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS address_answers (
+    note_id    INTEGER PRIMARY KEY REFERENCES notes(id),
+    customer   TEXT NOT NULL,
+    parts      TEXT NOT NULL,    -- JSON: {part: text}, only the parts he typed
+    skipped    INTEGER NOT NULL, -- 1: he said he does not have it all yet
+    entered_by TEXT NOT NULL,
+    entered_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS address_answers_no_insert BEFORE INSERT ON address_answers
+WHEN EXISTS (SELECT 1 FROM note_locks WHERE note_id = NEW.note_id)
+BEGIN SELECT RAISE(ABORT, 'the note is locked'); END;
+CREATE TRIGGER IF NOT EXISTS address_answers_no_update BEFORE UPDATE ON address_answers
+WHEN EXISTS (SELECT 1 FROM note_locks WHERE note_id = OLD.note_id)
+BEGIN SELECT RAISE(ABORT, 'the note is locked'); END;
+CREATE TRIGGER IF NOT EXISTS address_answers_no_delete BEFORE DELETE ON address_answers
+WHEN EXISTS (SELECT 1 FROM note_locks WHERE note_id = OLD.note_id)
+BEGIN SELECT RAISE(ABORT, 'the note is locked'); END;
 """
 
 _COLUMNS = (
@@ -208,6 +244,17 @@ class AccountChoice:
     name: str
     city: str | None
     created: bool  # this app created it
+
+
+@dataclass(frozen=True)
+class AddressState:
+    """What is known about the picked customer's two addresses."""
+
+    known: dict[str, str]             # what the CRM has
+    missing: tuple[str, ...] | None   # what it lacks; None: not looked up yet
+    answer: dict[str, str] | None     # what the note's author typed
+    skipped: bool                     # he said he does not have it all yet
+    decided: bool                     # nothing is left to ask
 
 
 @dataclass(frozen=True)
@@ -300,6 +347,17 @@ def _to_candidate(row: tuple) -> Candidate:
         decided_by=decided_by,
         decided_at=decided_at,
     )
+
+
+def _customer(account: AccountChoice) -> str:
+    """What picks and answers about a customer are tied to. A new customer
+    stays "new" after the writer creates it."""
+    return "new" if account.created or account.crm_id is None else account.crm_id
+
+
+def spoken(name: str) -> str:
+    """"billing_code" -> "billing zip"."""
+    return name.replace("_code", "_zip").replace("_", " ")
 
 
 class CandidateStore:
@@ -571,9 +629,8 @@ class CandidateStore:
             raise ValueError("confirm the contact name first")
         if email is not None and email.state == "pending":
             raise ValueError("confirm or reject the email first")
-        # A new customer stays "new" after the writer creates it.
-        customer = "new" if account.created or account.crm_id is None else account.crm_id
-        return [name.value, email.value if email is not None and email.state == "confirmed" else None, customer]
+        return [name.value, email.value if email is not None and email.state == "confirmed" else None,
+                _customer(account)]
 
     def contact_to_search(self, note_id: int, actor: str) -> tuple[Note, str | None, str | None]:
         """The note, its confirmed email and its customer's CRM id, if actor may
@@ -657,6 +714,102 @@ class CandidateStore:
              json.dumps([choice.name, choice.company, choice.email, choice.phone]),
              int(choice.created), actor, self._now()),
         )
+
+    # --- The customer's addresses ---
+
+    def _picked_customer(self, note_id: int) -> AccountChoice:
+        account = self.account_choice(note_id)
+        if account is None:
+            raise ValueError("pick the customer first")
+        return account
+
+    def address(self, note_id: int) -> AddressState | None:
+        """The addresses of the note's customer, or None if no customer is picked."""
+        account = self.account_choice(note_id)
+        if account is None:
+            return None
+        customer = _customer(account)
+        look = self._conn.execute(
+            "SELECT known FROM address_looks WHERE note_id = ? AND customer = ?", (note_id, customer)
+        ).fetchone()
+        if customer == "new":
+            known, missing = {}, ADDRESS_FIELDS  # nothing to look up
+        elif look is None:
+            known, missing = {}, None
+        else:
+            known = json.loads(look[0])
+            missing = tuple(name for name in ADDRESS_FIELDS if name not in known)
+        row = self._conn.execute(
+            "SELECT parts, skipped FROM address_answers WHERE note_id = ? AND customer = ?", (note_id, customer)
+        ).fetchone()
+        answer, skipped = (None, False) if row is None else (json.loads(row[0]), bool(row[1]))
+        decided = missing is not None and (skipped or set(missing) <= set(answer or {}))
+        return AddressState(known, missing, answer, skipped, decided)
+
+    def address_to_look_up(self, note_id: int, actor: str) -> tuple[Note, str]:
+        """The note and its customer's CRM id, if actor may look up the
+        addresses now. Raises otherwise."""
+        note = self._require_unlocked(note_id)
+        self._require_author(note, actor, "crm.search")
+        customer = _customer(self._picked_customer(note_id))
+        if customer == "new":
+            raise ValueError("a new customer has no address to look up")
+        return note, customer
+
+    def save_address_look(self, note_id: int, known: Mapping[str, str]) -> AddressState:
+        """Remember what the CRM had. It replaces the note's last look."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO address_looks (note_id, customer, known, looked_at) VALUES (?, ?, ?, ?)",
+            (note_id, _customer(self._picked_customer(note_id)), json.dumps(dict(known)), self._now()),
+        )
+        return self.address(note_id)
+
+    def enter_address(self, note_id: int, actor: str, parts: Mapping[str, str],
+                      skip: bool = False) -> AddressState:
+        """Save what the note's author typed for the parts the CRM lacks.
+        skip: he does not have the rest yet. Without it, every part is needed."""
+        note = self._require_unlocked(note_id)
+        self._require_author(note, actor, "crm.enter_address")
+        customer = _customer(self._picked_customer(note_id))
+        current = self.address(note_id)
+        if current.missing is None:
+            raise ValueError("look up the customer's addresses in the CRM first")
+        if not current.missing:
+            raise ValueError("the CRM already has both addresses")
+
+        typed = {}
+        for name, value in parts.items():
+            if name not in ADDRESS_FIELDS:
+                raise ValueError("that is not part of an address")
+            if name in current.known:
+                raise ValueError(f"the CRM already has the {spoken(name)}")
+            if not isinstance(value, str):
+                raise ValueError(f"the {spoken(name)} must be text")
+            value = " ".join(value.split())
+            if len(value) > (MAX_STREET_CHARS if name.endswith("street") else MAX_ADDRESS_CHARS):
+                raise ValueError(f"the {spoken(name)} is too long")
+            if value:
+                typed[name] = value
+        left_out = [spoken(name) for name in current.missing if name not in typed]
+        if left_out and not skip:
+            raise ValueError("still missing: " + ", ".join(left_out))
+        skipped = bool(left_out)
+        if (typed, skipped) == (current.answer, current.skipped):
+            return current  # a second tap changes nothing
+
+        decision = self._policy.check(ActionRequest(
+            "crm.enter_address", requester=actor, record_owner=note.author,
+            # Which parts, not the address itself: the log cannot be cleaned up later.
+            details={"note_id": note_id, "parts": sorted(typed), "skipped": skipped},
+        ))
+        if not decision.allowed:
+            raise ActionRefused(decision)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO address_answers"
+            " (note_id, customer, parts, skipped, entered_by, entered_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (note_id, customer, json.dumps(typed), int(skipped), actor, self._now()),
+        )
+        return self.address(note_id)
 
     def _check_policy(self, action_type: str, actor: str, candidate: Candidate,
                       note: Note, extra: dict) -> None:
