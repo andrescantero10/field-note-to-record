@@ -25,7 +25,7 @@ sections 6 and 7 here or any pricing or catalog code.
 ## 1. State at the end of 2026-11-16
 
 Everything below is committed and pushed to `origin/main`. Check with
-`git log --oneline` and `.venv/bin/pytest -q` (expect **1377 passed**) before
+`git log --oneline` and `.venv/bin/pytest -q` (expect **1413 passed**) before
 trusting this section.
 
 | Commit | What |
@@ -89,9 +89,25 @@ and make a paid call.
 
 ### Start here next
 
-**Next: Task 15b (the approval on the phone page).** Tasks 1 to 14 and 15a are
-done; see the "As built" blocks in section 7, Task 15a included. Then
-Task 16 (audit export) and Task 18 (demo script).
+**Next: CRM fit 2 (the check before every write).** The company reorganized its
+CRM in December 2026, so the app is being fitted to it before Task 15b. Read
+`private/CRM_CHANGES_2026-12-31.md` first: it has the conflicts, the design and
+the open questions for the owner. Order, one task each, each with its own plan:
+
+1. Done 2026-12-31: pipeline, stage and `zoho_names.json` (see "As built, CRM
+   fit 1" after 10b in section 7).
+2. Before a write, read Zoho's pipelines and required fields (read-only) and
+   stop with a plain message if they no longer match `zoho_names.json`. Needs
+   new read permissions, so `scripts/zoho_connect.py` must be run again.
+3. Look for an existing account and contact before creating one; the person
+   picks. Never overwrite a filled field. Copy the contact's lead source.
+4. Discounts per line, before tax: `docs/PRICING_SPEC.md`, engine and page here,
+   the checker in a **fresh session**.
+5. Products and quantities (never prices) on the deal, if the owner agrees.
+
+Then Task 15b (the approval on the phone page; the owner's answer on discounts
+may change it), Task 16 (audit export) and Task 18 (demo script). Tasks 1 to 14
+and 15a are done; see the "As built" blocks in section 7.
 
 The course submission is done: the Final Project report was submitted on
 2026-12-05. The project continues toward real use at the company. The report
@@ -684,7 +700,7 @@ Add `fastapi`, `uvicorn` and `httpx` (needed by the test client) in this task.
   token or the secret; network errors are raised `from None`.
 - Records: Accounts `Account_Name`; Contacts `First_Name`/`Last_Name` (split
   on the last space), `Email`, `Phone`, `Account_Name` lookup, upsert on
-  `Email` when there is one; Deals `Deal_Name`, `Stage: "Qualification"`,
+  `Email` when there is one; Deals `Deal_Name`, `Stage: "Qualification"` (changed, see CRM fit 1 below),
   `Account_Name` and `Contact_Name` lookups; Tasks `Subject`, `Due_Date`,
   `What_Id` + `$se_module: "Deals"`, `Who_Id`. Update by id is `PUT`. All
   were accepted live.
@@ -697,6 +713,23 @@ Add `fastapi`, `uvicorn` and `httpx` (needed by the test client) in this task.
   anything real. Failed tries left unused refresh tokens in his Zoho account.
 - Next for real company use: a Zoho sandbox in the company org (owner's
   decision), a real login, consent for sending notes to the model.
+
+**As built, CRM fit 1 (pipeline, stage, names file), 2026-12-31.**
+- `src/fieldnote/zoho_names.json` holds `new_deal` (pipeline, stage) and
+  `fields` (module, our name, Zoho's name). `load_zoho_names()` in `crm.py`
+  checks it: exactly the entries in `FIELDS_WE_WRITE`, no Zoho field twice, no
+  name containing a word in `NEVER_WRITTEN`. `ZohoCrm(names=...)` takes another
+  set, for tests.
+- `save_deal` sends pipeline and stage only when `existing_id` is None.
+- The values must be the ones Zoho **stores**, which can differ from the labels
+  on screen. Spaces inside a name are kept as written.
+- No `trigger` key is sent, so Zoho's own workflow rules run on our saves. A
+  test keeps it that way.
+- `FakeZoho` in `tests/test_zoho.py` refuses a deal with no pipeline or with a
+  stage from another pipeline (`PIPELINES`). Its error codes are our guess.
+- Not tried live: the test org needs a "Sales" pipeline with "New Deal" first.
+  Until then a note with a product stops at the deal, after its account and
+  contact were saved; "Write to CRM" can be tapped again later.
 
 **Plan for 10b (the live client). Not started; waits for the developer.**
 What he was told to do (2026-11-16), in his words "exactly what to do":

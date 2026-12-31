@@ -32,7 +32,7 @@ version = { attr = "fieldnote.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-fieldnote = ["static/*"]  # the phone page
+fieldnote = ["static/*", "zoho_names.json"]  # the phone page; the names Zoho uses
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -13,7 +13,7 @@ import pytest
 from fieldnote.audit import AuditLog
 from fieldnote.candidates import CandidateStore
 from fieldnote.crm import (
-    DEAL_STAGE,
+    NAMES_PATH,
     Account,
     Contact,
     CrmError,
@@ -23,6 +23,7 @@ from fieldnote.crm import (
     describe_org,
     exchange_code,
     get_crm,
+    load_zoho_names,
 )
 from fieldnote.extraction import check_model_output
 from fieldnote.policy import PolicyEngine
@@ -32,6 +33,7 @@ from fieldnote.writer import Writer
 ACCOUNTS = "https://accounts.zoho.com"
 API = "https://www.zohoapis.com"
 ORG_ID = "60012345678"
+PIPELINES = {"Sales": ("New Deal", "Won", "Lost"), "Rentals": ("New Rental", "Returned")}
 SECRETS = ("client-secret-XYZ", "refresh-token-ABC", "access-token-1", "access-token-2")
 
 
@@ -65,12 +67,27 @@ class FakeZoho:
             code, self.refuse_next = self.refuse_next, None
             return httpx2.Response(400, json={"data": [{"code": code, "status": "error",
                                                         "message": "bad", "details": {}}]})
+        if request.url.path.startswith("/crm/v8/Deals"):
+            refused = self.check_deal(request)
+            if refused:
+                return httpx2.Response(400, json={"data": [{"code": refused, "status": "error",
+                                                            "message": "bad", "details": {}}]})
         self.next_id += 1
         action = "update" if request.method == "PUT" else "insert"
         return httpx2.Response(201 if request.method == "POST" else 200, json={"data": [{
             "code": "SUCCESS", "status": "success", "action": action, "message": "record added",
             "details": {"id": str(self.next_id), "Created_Time": "2026-12-05T10:00:00-05:00"},
         }]})
+
+    @staticmethod
+    def check_deal(request):
+        """A new deal needs a pipeline, and a stage that belongs to it."""
+        (deal,) = json.loads(request.content)["data"]
+        if request.method == "POST" and not (deal.get("Pipeline") and deal.get("Stage")):
+            return "MANDATORY_NOT_FOUND"
+        if "Stage" in deal and deal["Stage"] not in PIPELINES.get(deal.get("Pipeline"), ()):
+            return "INVALID_DATA"
+        return None
 
     def token(self, request):
         form = dict(httpx2.QueryParams(request.content.decode()))
@@ -95,9 +112,9 @@ class FakeZoho:
                 if r.url.path.startswith("/crm/v8/") and r.url.path != "/crm/v8/org"]
 
 
-def make_client(zoho, allowed_org_id=ORG_ID):
+def make_client(zoho, allowed_org_id=ORG_ID, names=None):
     return ZohoCrm(client_id="client-id-1", client_secret="client-secret-XYZ",
-                   refresh_token="refresh-token-ABC", allowed_org_id=allowed_org_id,
+                   refresh_token="refresh-token-ABC", allowed_org_id=allowed_org_id, names=names,
                    http=httpx2.Client(transport=httpx2.MockTransport(zoho)))
 
 
@@ -242,7 +259,16 @@ def test_a_contact_without_an_email_is_inserted_and_one_word_is_the_last_name(cr
 def test_save_a_deal(crm, zoho):
     crm.save_deal(Deal("Bayside Packaging - 2026-11-16", account_id="1001", contact_id="1002"))
     assert zoho.record_calls() == [("POST", "/crm/v8/Deals", {"data": [{
-        "Deal_Name": "Bayside Packaging - 2026-11-16", "Stage": DEAL_STAGE,
+        "Deal_Name": "Bayside Packaging - 2026-11-16", "Pipeline": "Sales", "Stage": "New Deal",
+        "Account_Name": {"id": "1001"}, "Contact_Name": {"id": "1002"}}]})]
+
+
+def test_updating_a_deal_never_touches_its_pipeline_or_stage(crm, zoho):
+    # A salesperson may have moved the deal on since the app created it.
+    crm.save_deal(Deal("Bayside Packaging - 2026-11-16", account_id="1001", contact_id="1002"),
+                  existing_id="5551234")
+    assert zoho.record_calls() == [("PUT", "/crm/v8/Deals/5551234", {"data": [{
+        "Deal_Name": "Bayside Packaging - 2026-11-16",
         "Account_Name": {"id": "1001"}, "Contact_Name": {"id": "1002"}}]})]
 
 
@@ -259,6 +285,141 @@ def test_each_action_takes_only_its_own_kind_of_record(crm, zoho):
         with pytest.raises(TypeError):
             call()
     assert zoho.record_calls() == []
+
+
+def test_the_app_writes_these_fields_and_no_others(crm, zoho):
+    # Every record as full as it can be, new and updated. Zoho works out
+    # amounts, costs, commissions and regions itself; the app must not.
+    for existing_id in (None, "5551234"):
+        crm.save_account(Account("A"), existing_id)
+        crm.save_contact(Contact("Priya Shah", "p@x.example", "555-0142", "1001"), existing_id)
+        crm.save_deal(Deal("D", "1001", "1002"), existing_id)
+    crm.create_task(Task("T", date(2026, 11, 20), "1003", "1002"))
+
+    sent = {}
+    for _, path, body in zoho.record_calls():
+        sent.setdefault(path.split("/")[3], set()).update(body["data"][0])
+        assert "trigger" not in body  # left out, so Zoho runs its own rules as for any save
+    assert sent == {
+        "Accounts": {"Account_Name"},
+        "Contacts": {"First_Name", "Last_Name", "Email", "Phone", "Account_Name"},
+        "Deals": {"Deal_Name", "Pipeline", "Stage", "Account_Name", "Contact_Name"},
+        "Tasks": {"Subject", "Due_Date", "What_Id", "$se_module", "Who_Id"},
+    }
+
+
+# --- The file of Zoho names --------------------------------------------------------------------
+
+
+def shipped_names():
+    return json.loads(NAMES_PATH.read_text(encoding="utf-8"))
+
+
+def write_names(tmp_path, names):
+    path = tmp_path / "names.json"
+    path.write_text(names if isinstance(names, str) else json.dumps(names), encoding="utf-8")
+    return path
+
+
+def test_a_new_name_in_the_file_is_the_name_sent(zoho, tmp_path):
+    # Every name is changed, so one still written in the code would show here.
+    renamed = shipped_names()
+    renamed["new_deal"] = {"pipeline": "Rentals", "stage": "New Rental"}
+    for module, fields in renamed["fields"].items():
+        renamed["fields"][module] = {ours: f"X_{theirs}" for ours, theirs in fields.items()}
+    # The fake Zoho reads these two by their usual names.
+    renamed["fields"]["Deals"] |= {"pipeline": "Pipeline", "stage": "Stage"}
+    client = make_client(zoho, names=load_zoho_names(write_names(tmp_path, renamed)))
+    client.connect()
+
+    client.save_account(Account("A"))
+    client.save_contact(Contact("Priya Shah", "p@x.example", "555-0142", "1001"))
+    client.save_deal(Deal("D", "1001", "1002"))
+    client.create_task(Task("T", date(2026, 11, 20), "1003", "1002"))
+
+    account, contact, deal, task = [body for _, _, body in zoho.record_calls()]
+    assert account["data"] == [{"X_Account_Name": "A"}]
+    assert contact == {"data": [{"X_First_Name": "Priya", "X_Last_Name": "Shah", "X_Email": "p@x.example",
+                                 "X_Phone": "555-0142", "X_Account_Name": {"id": "1001"}}],
+                       "duplicate_check_fields": ["X_Email"]}
+    assert deal["data"] == [{"X_Deal_Name": "D", "Pipeline": "Rentals", "Stage": "New Rental",
+                             "X_Account_Name": {"id": "1001"}, "X_Contact_Name": {"id": "1002"}}]
+    assert task["data"] == [{"X_Subject": "T", "X_Due_Date": "2026-11-20", "X_What_Id": {"id": "1003"},
+                             "$se_module": "Deals", "X_Who_Id": {"id": "1002"}}]
+
+
+def test_a_stage_that_is_not_in_the_pipeline_is_refused_by_zoho(zoho, tmp_path):
+    names = shipped_names()
+    names["new_deal"]["stage"] = "New Rental"
+    client = make_client(zoho, names=load_zoho_names(write_names(tmp_path, names)))
+    client.connect()
+    with pytest.raises(CrmError, match="INVALID_DATA"):
+        client.save_deal(Deal("D"))
+
+
+def test_two_spaces_inside_a_stage_name_are_kept(tmp_path):
+    # Zoho compares the stored text exactly, so the app must not tidy it.
+    names = shipped_names()
+    names["new_deal"]["stage"] = "Ready  to Ship"
+    assert load_zoho_names(write_names(tmp_path, names)).stage == "Ready  to Ship"
+
+
+@pytest.mark.parametrize("field", [
+    "Amount", "Unit_Price", "Grand_Total", "Discount", "Line_Tax", "Item_Cost", "Sales_Commission",
+    "Net_Profit", "Dealer_Rebate", "GROSS", "Sales_Region",
+])
+def test_a_money_or_calculated_field_in_the_file_is_refused(tmp_path, field):
+    names = shipped_names()
+    names["fields"]["Deals"]["name"] = field
+    with pytest.raises(ValueError, match=field):
+        load_zoho_names(write_names(tmp_path, names))
+
+
+def _without(section, key):
+    def change(names):
+        del (names[section] if section != "Deals" else names["fields"]["Deals"])[key]
+    return change
+
+
+def _with(value, *path):
+    def change(names):
+        for step in path[:-1]:
+            names = names[step]
+        names[path[-1]] = value
+    return change
+
+
+@pytest.mark.parametrize("change", [
+    _without("new_deal", "pipeline"),
+    _without("new_deal", "stage"),
+    _without("fields", "Tasks"),
+    _without("Deals", "account"),
+    _with("Note", "fields", "Deals", "note"),       # a field the app does not know
+    _with({"name": "Name"}, "fields", "Quotes"),    # a module the app does not write
+    _with({}, "extra"),
+    _with("", "new_deal", "stage"),
+    _with("  ", "new_deal", "pipeline"),
+    _with(" New Deal", "new_deal", "stage"),
+    _with(None, "fields", "Deals", "name"),
+    _with(["Deal_Name"], "fields", "Deals", "name"),
+    _with("Stage", "fields", "Deals", "name"),      # two of our values in one Zoho field
+    _with("Deal Name", "fields", "Deals", "name"),  # a label, not the name Zoho's API uses
+    _with("Sales", "new_deal"),
+    _with([], "fields"),
+])
+def test_a_names_file_with_a_mistake_is_refused(tmp_path, change):
+    names = shipped_names()
+    change(names)
+    with pytest.raises(ValueError, match="names.json"):
+        load_zoho_names(write_names(tmp_path, names))
+
+
+@pytest.mark.parametrize("text", ["", "{", "[]", "null"])
+def test_a_names_file_that_cannot_be_read_is_refused(tmp_path, text):
+    with pytest.raises(ValueError, match="names.json"):
+        load_zoho_names(write_names(tmp_path, text))
+    with pytest.raises(ValueError, match="missing.json"):
+        load_zoho_names(tmp_path / "missing.json")
 
 
 # --- When Zoho says no -------------------------------------------------------------------------

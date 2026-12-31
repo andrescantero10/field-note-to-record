@@ -57,7 +57,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 cp .env.example .env        # defaults: fake AI, mock CRM, fully offline
-pytest                      # 1,377 tests, about 17 seconds
+pytest                      # 1,413 tests, about 17 seconds
 uvicorn --factory fieldnote.main:app
 ```
 
@@ -92,6 +92,10 @@ to a real Zoho CRM **test** org instead:
    ```bash
    python scripts/zoho_connect.py
    ```
+
+4. In that org, make sure Deals has a pipeline named "Sales" with a stage
+   named "New Deal", or put your own names in `src/fieldnote/zoho_names.json`.
+   Zoho refuses a deal whose stage is not in its pipeline.
 
 From then on the app checks the org every time it connects and refuses to
 start or write if it is not the approved test org.
@@ -174,6 +178,7 @@ where each rule is enforced are in [`docs/architecture.md`](docs/architecture.md
 | `src/fieldnote/llm.py`, `extraction.py` | Model adapter; turns a note into checked suggestions |
 | `src/fieldnote/candidates.py` | Suggestions and the reviewer's decisions |
 | `src/fieldnote/writer.py`, `crm.py` | Writes reviewed notes to the CRM; the CRM adapter (mock and live Zoho) |
+| `src/fieldnote/zoho_names.json` | The names Zoho uses: pipeline, first stage, fields |
 | `scripts/zoho_connect.py` | One-time Zoho setup helper |
 | `src/fieldnote/policy.py`, `policy_table.py` | The color table and the engine that applies it |
 | `src/fieldnote/audit.py` | Append-only audit log with a hash chain |
@@ -207,8 +212,10 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 - The live Zoho client is tried on a Developer Edition org only. It writes as
   the Zoho user who created the Self Client, not as each salesperson. Using
   the company's own CRM needs a sandbox there first and the owner's sign-off.
-- New deals go in at the "Qualification" stage with no amount: the deal's
-  products and prices stay in the app.
+- New deals go into the pipeline and first stage named in
+  `src/fieldnote/zoho_names.json`, with no amount: the deal's products and
+  prices stay in the app. Updating a deal never changes its stage. The new
+  pipeline and stage are tested against a fake Zoho, not yet a real org.
 - The same note is never written twice, but a second note about the same
   company creates a second account (contacts are matched by email).
 - A crash in the instant between the CRM saving a record and the app
@@ -233,10 +240,13 @@ Use invented notes only, especially with `LLM_PROVIDER=claude`.
 
 ## Next steps
 
-1. The approval screen: ask, approve and decline on the phone page. The rules
+1. Fit the way a real sales CRM is set up: check Zoho's stages and required
+   fields before writing, look for an existing customer before creating one,
+   and take discounts off a line instead of the whole quote.
+2. The approval screen: ask, approve and decline on the phone page. The rules
    behind it are built.
-2. Audit log export.
-3. Toward the company's CRM: a Zoho sandbox in the company org, a real login
+3. Audit log export.
+4. Toward the company's CRM: a Zoho sandbox in the company org, a real login
    instead of the "acting as" picker, and consent for sending note text to the AI.
 
 ## How AI was used

@@ -16,4 +16,5 @@ Changes between the original design report and what this prototype builds.
 |---|---|---|
 | 2026-11-14 | Quotes now include sales tax per line (rate from the catalog row; 0 = untaxed). The subtotal includes tax. | A read-only review of the distributor's real CRM showed every quote carries line-level tax. Pre-tax quotes would not match what the business sends. |
 | 2026-11-14 | Discount changed from a percentage to a dollar amount, applied once after tax, never larger than the subtotal. Any discount is still Red. | The same review showed discounts are entered as flat dollar amounts on the quote. |
+| 2026-12-31 | New deals go to a named pipeline and stage ("Sales", "New Deal") instead of "Qualification". Zoho's names moved from the code to `src/fieldnote/zoho_names.json`. Updating a deal no longer sends its stage. | The distributor reorganized its CRM: deals now need a pipeline, and the old stage was retired. |
 | 2026-11-14 | Pricing rules written down in `docs/PRICING_SPEC.md`. | The independent validation module must be written from a spec, without reading the pricing code. |

@@ -8,7 +8,7 @@ Solution Design Report.
 
 | Evidence | Result |
 |---|---|
-| Automated tests | **1,377 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
+| Automated tests | **1,413 passing** (`pytest`), no network and no API key needed; run on GitHub on every push (Python 3.11 and 3.13) |
 | Hostile inputs | 10 sample notes × 11 hostile model answers, run three ways (330 runs): nothing bad happened in any of them |
 | Deliberate breaks ("mutation checks") | Over 240 one-line breaks of real rules across the tasks; every break that changed behavior made a test fail |
 | Real model calls | 4 calls to Claude Opus 5.5 with invented notes; one result led to a code change |
@@ -24,7 +24,7 @@ Solution Design Report.
 | `test_extraction.py` | 78 | Spans come from the note, "not stated" when absent, only allowed keys survive, no prices |
 | `test_candidates.py` | 66 | Confirm, reject, edit; the one-by-one rule; the author-only rule; the lock |
 | `test_crm.py` | 62 | The CRM adapter has four actions only; the mock behaves like the real CRM |
-| `test_zoho.py` | 46 | The live Zoho client against a fake Zoho: the org check, tokens only to Zoho's servers, record shapes, refusals, retry on an expired token |
+| `test_zoho.py` | 82 | The live Zoho client against a fake Zoho: the org check, tokens only to Zoho's servers, the exact fields written, a new deal's pipeline and stage, mistakes in the names file, refusals, retry on an expired token |
 | `test_page.py` | 53 | The page never turns text into code and loads nothing from another site |
 | `test_llm.py` | 49 | The model adapter, its fake, and how model errors are handled |
 | `test_catalog.py` | 40 | Dated prices, discontinued and future products, hard stops |
@@ -131,6 +131,7 @@ show the tests notice. Examples, and the counts recorded per task in
 | Checker connected to quotes | 16 | the note never compared; a failed quote called validated; the database accepting an unchecked quote |
 | Release and approval | 24 | the requester taken from the caller; the policy answer ignored; the database accepting a self-approval |
 | Live Zoho client | 11 | a production org accepted; any org id accepted; look-alike Zoho addresses accepted; a refused record counted as saved |
+| Zoho names file | 26 | the stage sent again on an update; a deal with no pipeline; a money field accepted in the file |
 
 Two breaks were not caught and both were examined: one did not actually change
 behavior (the mock CRM closes itself), so a real version was run and caught;
@@ -179,6 +180,10 @@ before saving anything; Zoho's regular API address refused the token (HTTP
 | Note typed with the fake model, fields filled in by hand, "Write to CRM" | Account, contact (with email) and task created in Zoho, linked to the account |
 | Invented note read by Claude, with two products, "Write to CRM" | Account, contact, deal and task created; the deal at the "Qualification" stage, linked to the account and contact, with no amount |
 
+This check was made before 2026-12-31, when new deals moved from the
+"Qualification" stage to the pipeline and stage in `zoho_names.json`. The new
+names have not been tried on a real org yet.
+
 Not checked: the Dictate button (it needs a voice, and HTTPS on a phone), a
 real phone, and automated browser tests.
 
@@ -186,6 +191,6 @@ real phone, and automated browser tests.
 
 ```bash
 pip install -e ".[dev]"
-pytest                          # all 1,377 tests, offline
+pytest                          # all 1,413 tests, offline
 pytest tests/test_injection.py  # the hostile-input matrix only
 ```

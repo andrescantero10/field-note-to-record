@@ -20,6 +20,9 @@ and never with an org Zoho reports as "production". It checks this every time
 it connects, before any record is sent. Tokens are sent only to Zoho's own
 servers and never appear in an error message or a log.
 
+The names Zoho uses (the pipeline, the first stage, the fields) are not in this
+code. They are in zoho_names.json, so a renamed stage is a one-line edit there.
+
 The mock copies the real CRM where it matters for our code:
 - A contact's email is unique. Saving a contact whose email already exists
   updates that contact instead of making a second one.
@@ -34,10 +37,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import httpx2
@@ -304,8 +309,68 @@ API_VERSION = "v8"
 DEFAULT_ACCOUNTS_URL = "https://accounts.zoho.com"
 LIVE_SETTINGS = ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN", "ZOHO_ALLOWED_ORG_ID")
 FORBIDDEN_ORG_TYPE = "production"
-DEAL_STAGE = "Qualification"  # the first stage of Zoho's default sales pipeline
 TIMEOUT_SECONDS = 20
+
+
+# --- The names Zoho uses ---
+
+NAMES_PATH = Path(__file__).with_name("zoho_names.json")
+
+# What the names file must hold: the fields the app fills in, and no others.
+FIELDS_WE_WRITE = {
+    ACCOUNTS: {"name"},
+    CONTACTS: {"first_name", "last_name", "email", "phone", "account"},
+    DEALS: {"name", "pipeline", "stage", "account", "contact"},
+    TASKS: {"subject", "due_date", "deal", "contact"},
+}
+
+# Zoho works these out itself. A field with one of these words in its name can
+# never be put in the names file, so the app can never write it.
+NEVER_WRITTEN = ("amount", "price", "total", "discount", "tax", "cost", "commission",
+                 "profit", "rebate", "gross", "region")
+
+
+@dataclass(frozen=True)
+class ZohoNames:
+    pipeline: str  # where a new deal goes
+    stage: str     # and its first stage
+    fields: dict[str, dict[str, str]]  # module -> our name for a field -> Zoho's name
+
+
+def load_zoho_names(path: str | os.PathLike[str] = NAMES_PATH) -> ZohoNames:
+    """Read the names file. Any mistake in it is a ValueError, so the app
+    does not start with a file it would only trip over at the first write."""
+    path = Path(path)
+
+    def need(ok: bool, problem: str) -> None:
+        if not ok:
+            raise ValueError(f"{path.name}: {problem}")
+
+    def need_keys(value: object, keys: set[str], where: str) -> None:
+        need(isinstance(value, dict) and set(value) == keys,
+             f"{where} must have exactly these entries: {sorted(keys)}")
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError(f"{path.name}: cannot be read as JSON") from None
+    need_keys(raw, {"new_deal", "fields"}, "the file")
+    need_keys(raw["new_deal"], {"pipeline", "stage"}, "new_deal")
+    for key, value in raw["new_deal"].items():
+        # Only the ends are checked: Zoho may store two spaces inside a name.
+        need(isinstance(value, str) and value != "" and value == value.strip(),
+             f"new_deal {key} must be text with no space at either end")
+    need_keys(raw["fields"], set(FIELDS_WE_WRITE), "fields")
+    for module, ours in FIELDS_WE_WRITE.items():
+        names = raw["fields"][module]
+        need_keys(names, ours, module)
+        for name in names.values():
+            need(isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) is not None,
+                 f"{module}: {name!r} is not a Zoho field name")
+            need(not any(word in name.lower() for word in NEVER_WRITTEN),
+                 f"{module}: the app must never write {name}")
+        need(len(set(names.values())) == len(names), f"{module}: a Zoho field is named twice")
+    return ZohoNames(raw["new_deal"]["pipeline"], raw["new_deal"]["stage"], raw["fields"])
 
 
 # Zoho's data centers. A host must end with one of these exactly, so a
@@ -397,13 +462,11 @@ def developer_api_domain(api_domain: str) -> str:
     return "https://developer." + host.split(".", 1)[1]
 
 
-def _split_name(name: str) -> dict[str, str]:
-    """Zoho requires a contact's last name. "Priya Shah" becomes first name
-    Priya and last name Shah; a single word becomes the last name."""
+def _split_name(name: str) -> tuple[str, str]:
+    """First and last name. Zoho requires a contact's last name, so "Priya
+    Shah" becomes ("Priya", "Shah") and a single word is the last name."""
     words = name.split()
-    if len(words) == 1:
-        return {"Last_Name": words[0]}
-    return {"First_Name": " ".join(words[:-1]), "Last_Name": words[-1]}
+    return " ".join(words[:-1]), words[-1]
 
 
 class ZohoCrm:
@@ -413,7 +476,9 @@ class ZohoCrm:
     def __init__(self, *, client_id: str, client_secret: str, refresh_token: str,
                  allowed_org_id: str, accounts_url: str = DEFAULT_ACCOUNTS_URL,
                  api_domain: str | None = None,
-                 http: httpx2.Client | None = None) -> None:
+                 http: httpx2.Client | None = None,
+                 names: ZohoNames | None = None) -> None:
+        self._names = names or load_zoho_names()
         # api_domain overrides the address Zoho's token answer gives. Needed
         # for Developer Edition orgs, which Zoho serves from developer.zohoapis.
         self._api_override = (_check_zoho_url(api_domain, "api", "ZOHO_API_DOMAIN")
@@ -516,40 +581,52 @@ class ZohoCrm:
 
     def save_account(self, account: Account, existing_id: str | None = None) -> str:
         self._check(account, Account, "save_account")
-        return self._save(ACCOUNTS, {"Account_Name": account.name}, existing_id)
+        zoho = self._names.fields[ACCOUNTS]
+        return self._save(ACCOUNTS, {zoho["name"]: account.name}, existing_id)
 
     def save_contact(self, contact: Contact, existing_id: str | None = None) -> str:
         self._check(contact, Contact, "save_contact")
-        fields: dict[str, Any] = _split_name(contact.name)
+        zoho = self._names.fields[CONTACTS]
+        first_name, last_name = _split_name(contact.name)
+        fields: dict[str, Any] = {zoho["last_name"]: last_name}
+        if first_name:
+            fields[zoho["first_name"]] = first_name
         if contact.email:
-            fields["Email"] = contact.email
+            fields[zoho["email"]] = contact.email
         if contact.phone:
-            fields["Phone"] = contact.phone
+            fields[zoho["phone"]] = contact.phone
         if contact.account_id:
-            fields["Account_Name"] = {"id": contact.account_id}
+            fields[zoho["account"]] = {"id": contact.account_id}
         # Email is unique in Zoho: the same email updates the same contact.
         return self._save(CONTACTS, fields, existing_id,
-                          upsert_on="Email" if contact.email else None)
+                          upsert_on=zoho["email"] if contact.email else None)
 
     def save_deal(self, deal: Deal, existing_id: str | None = None) -> str:
         self._check(deal, Deal, "save_deal")
-        fields: dict[str, Any] = {"Deal_Name": deal.name, "Stage": DEAL_STAGE}
+        zoho = self._names.fields[DEALS]
+        fields: dict[str, Any] = {zoho["name"]: deal.name}
+        if existing_id is None:
+            # Only a new deal gets a stage. A salesperson may have moved an
+            # existing one on, and sending it again would move it back.
+            fields[zoho["pipeline"]] = self._names.pipeline
+            fields[zoho["stage"]] = self._names.stage
         if deal.account_id:
-            fields["Account_Name"] = {"id": deal.account_id}
+            fields[zoho["account"]] = {"id": deal.account_id}
         if deal.contact_id:
-            fields["Contact_Name"] = {"id": deal.contact_id}
+            fields[zoho["contact"]] = {"id": deal.contact_id}
         return self._save(DEALS, fields, existing_id)
 
     def create_task(self, task: Task) -> str:
         self._check(task, Task, "create_task")
-        fields: dict[str, Any] = {"Subject": task.subject}
+        zoho = self._names.fields[TASKS]
+        fields: dict[str, Any] = {zoho["subject"]: task.subject}
         if task.due_date is not None:
-            fields["Due_Date"] = task.due_date.isoformat()
+            fields[zoho["due_date"]] = task.due_date.isoformat()
         if task.deal_id:
-            fields["What_Id"] = {"id": task.deal_id}
-            fields["$se_module"] = DEALS
+            fields[zoho["deal"]] = {"id": task.deal_id}
+            fields["$se_module"] = DEALS  # Zoho's own marker: the link is to a deal
         if task.contact_id:
-            fields["Who_Id"] = {"id": task.contact_id}
+            fields[zoho["contact"]] = {"id": task.contact_id}
         return self._save(TASKS, fields, None)
 
 

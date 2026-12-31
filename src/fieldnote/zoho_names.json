@@ -1,0 +1,31 @@
+{
+  "new_deal": {
+    "pipeline": "Sales",
+    "stage": "New Deal"
+  },
+  "fields": {
+    "Accounts": {
+      "name": "Account_Name"
+    },
+    "Contacts": {
+      "first_name": "First_Name",
+      "last_name": "Last_Name",
+      "email": "Email",
+      "phone": "Phone",
+      "account": "Account_Name"
+    },
+    "Deals": {
+      "name": "Deal_Name",
+      "pipeline": "Pipeline",
+      "stage": "Stage",
+      "account": "Account_Name",
+      "contact": "Contact_Name"
+    },
+    "Tasks": {
+      "subject": "Subject",
+      "due_date": "Due_Date",
+      "deal": "What_Id",
+      "contact": "Who_Id"
+    }
+  }
+}
